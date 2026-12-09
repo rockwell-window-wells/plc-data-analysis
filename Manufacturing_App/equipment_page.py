@@ -12,7 +12,7 @@ app.py needs:
     ...
     equipment_page.register_callbacks(app)
 
-The page menu lives in nav.py (PAGES already includes Equipment).
+The page menu lives in nav.py (PAGES entry "Equipment Management").
 """
 
 from dash import html
@@ -27,7 +27,7 @@ def layout():
         style={"backgroundColor": "#f1f5f9", "minHeight": "100vh",
                "fontFamily": "Inter, sans-serif"},
         children=[
-            navbar("Equipment"),
+            navbar("Equipment Management"),
             html.Div(style={"padding": "20px 28px"},
                      children=[equipment_section.layout()]),
         ],
