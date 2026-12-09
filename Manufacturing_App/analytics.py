@@ -26,14 +26,8 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import datetime as dt
 import os
-import yaml
 
-CONFIG_FILE = 'config_vars.yaml'
-
-with open(CONFIG_FILE, 'r') as file:
-    config_data = yaml.safe_load(file)
-    DB_PATH = config_data['db_path']
-# DB_PATH = "C:/Users/Ryan.Larson/Documents/Rockwell Manufacturing Database/manufacturing.db"
+DB_PATH = "C:/Users/Ryan.Larson/Documents/Rockwell Manufacturing Database/manufacturing.db"
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +224,7 @@ def get_cycles_for_explorer(
     date_end: str = None,
     employee_numbers: list = None,
     exclude_flagged: bool = True,
+    bag_numbers: list = None,
 ) -> pd.DataFrame:
     """
     Return cycle data for the Cycle Analysis explorer page.
@@ -241,6 +236,11 @@ def get_cycles_for_explorer(
         day_name      -- 'Monday' ... 'Sunday'
         operator_name -- name of the operator (or 'Unknown' if none matched)
         shift         -- operator's shift at cycle time
+        bag_label     -- 'Bag 07' style label ('No bag' if none recorded)
+        bag_cycles    -- recalculated lifetime cycles of the bag (falls back
+                         to the PLC counter if the database has not yet been
+                         through the recalculation)
+        bag_days      -- recalculated in-service days of the bag (same fallback)
 
     Unlike get_operator_cycle_times, this is not filtered to operators
     present for the full cycle -- it returns all cycles that match the
@@ -269,6 +269,10 @@ def get_cycles_for_explorer(
         params.append(end_dt)
     if exclude_flagged:
         where_clauses.append("c.exclusion_reason IS NULL")
+    if bag_numbers:
+        placeholders = ",".join("?" * len(bag_numbers))
+        where_clauses.append(f"c.bag_number IN ({placeholders})")
+        params.extend(int(b) for b in bag_numbers)
     if employee_numbers:
         placeholders = ",".join("?" * len(employee_numbers))
         where_clauses.append(f"""
@@ -284,6 +288,15 @@ def get_cycles_for_explorer(
 
     where_sql = ("WHERE " + " AND ".join(where_clauses)) if where_clauses else ""
 
+    # Use the recalculated bag columns when the database has them.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(cycles)")}
+    if "bag_cycles_calc" in cols:
+        bag_cycles_sql = "c.bag_cycles_calc"
+        bag_days_sql   = "c.bag_days_calc"
+    else:
+        bag_cycles_sql = "c.bag_cycles_raw"
+        bag_days_sql   = "c.bag_days_raw"
+
     df = pd.read_sql(f"""
         SELECT
             c.id              AS cycle_id,
@@ -294,8 +307,8 @@ def get_cycles_for_explorer(
             c.close_time,
             c.resin_time,
             c.bag_number,
-            c.bag_cycles_raw  AS bag_cycles,
-            c.bag_days_raw    AS bag_days,
+            {bag_cycles_sql}  AS bag_cycles,
+            {bag_days_sql}    AS bag_days,
             c.exclusion_reason
         FROM cycles c
         {where_sql}
@@ -309,6 +322,8 @@ def get_cycles_for_explorer(
     df["hour_of_day"]     = df["cycle_timestamp"].dt.hour
     df["day_of_week"]     = df["cycle_timestamp"].dt.dayofweek
     df["day_name"]        = df["cycle_timestamp"].dt.day_name()
+    df["bag_label"]       = df["bag_number"].map(
+        lambda b: f"Bag {int(b):02d}" if pd.notna(b) else "No bag")
 
     # Attach the operator name and shift for each cycle.
     # A cycle may have multiple operators; we pick the one with on_full_cycle=1.
@@ -330,18 +345,16 @@ def get_cycles_for_explorer(
         # Keep only the first full-cycle operator per cycle
         op_df = op_df.drop_duplicates(subset="cycle_id", keep="first")
         df = df.merge(
-            op_df[["cycle_id", "operator_name", "shift", "employee_number"]],
+            op_df[["cycle_id", "operator_name", "shift"]],
             on="cycle_id",
             how="left",
         )
     else:
-        df["operator_name"]  = "Unknown"
-        df["shift"]          = "Unknown"
-        df["employee_number"] = 0
+        df["operator_name"] = "Unknown"
+        df["shift"]         = "Unknown"
 
-    df["operator_name"]  = df["operator_name"].fillna("Unknown")
-    df["shift"]          = df["shift"].fillna("Unknown")
-    df["employee_number"] = df["employee_number"].fillna(0).astype(int)
+    df["operator_name"] = df["operator_name"].fillna("Unknown")
+    df["shift"]         = df["shift"].fillna("Unknown")
 
     return df
 

@@ -62,6 +62,7 @@ STATUS_COLORS = {
     eq.ST_AVAILABLE: "#f0fdf4",
     eq.ST_ACTIVE:    "#eff6ff",
     eq.ST_OFFLINE:   "#fffbeb",
+    eq.ST_RETIRED:   "#f1f5f9",
     eq.ST_PENDING:   "#f5f3ff",
 }
 
@@ -129,10 +130,11 @@ def layout():
             html.Div(style=PANEL, children=[
                 html.Label("Bag Number Status", style=TITLE),
                 html.Div(
-                    f"A number frees itself after "
-                    f"{eq.BAG_REUSE_AFTER_DAYS // 30} months with no cycles "
-                    f"and no card printed. Bags out for repair show as "
-                    f"Offline until then.",
+                    f"Idle up to {eq.BAG_OFFLINE_MAX_DAYS} days = Offline "
+                    f"(repair). Longer = Retired. A retired bag's number is "
+                    f"held for {eq.BAG_REUSE_AFTER_DAYS // 30} months after its "
+                    f"last cycle (so the bag tracking never mistakes a new "
+                    f"bag for an old one), then frees itself.",
                     style={**MSG, "marginTop": 0, "marginBottom": "10px"}),
                 dash_table.DataTable(
                     id="eq-status-table",
@@ -143,6 +145,7 @@ def layout():
                         {"name": "Last cycle",  "id": "last_seen"},
                         {"name": "Card printed", "id": "issued_at"},
                         {"name": "Idle (days)", "id": "idle_days"},
+                        {"name": "Available on", "id": "available_on"},
                     ],
                     data=_status_rows(),
                     sort_action="native",

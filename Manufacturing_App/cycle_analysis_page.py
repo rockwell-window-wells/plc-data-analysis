@@ -23,7 +23,6 @@ from dash import dcc, html, dash_table, Input, Output, State
 import dash_bootstrap_components as dbc
 
 from analytics import get_connection, get_cycles_for_explorer, get_operators_by_shift
-from nav import navbar
 
 import yaml
 
@@ -54,7 +53,7 @@ X_AXIS_OPTIONS = [
     {"label": "Layup Time (min)",     "value": "layup_time"},
     {"label": "Close Time (min)",     "value": "close_time"},
     {"label": "Resin Time (min)",     "value": "resin_time"},
-    {"label": "Bag Cycle Count",      "value": "bag_cycles"},
+    {"label": "Bag Lifetime Cycles",  "value": "bag_cycles"},
     {"label": "Bag Days in Service",  "value": "bag_days"},
 ]
 
@@ -64,6 +63,7 @@ COLOR_OPTIONS = [
     {"label": "Operator",    "value": "operator_name"},
     {"label": "Shift",       "value": "shift"},
     {"label": "Day of Week", "value": "day_name"},
+    {"label": "Bag",         "value": "bag_label"},
 ]
 
 # Ordered categories for day-of-week axis/color
@@ -76,6 +76,23 @@ PALETTE = [
     "#7c3aed", "#0891b2", "#be185d", "#65a30d",
     "#f59e0b", "#6366f1", "#14b8a6", "#f43f5e",
 ]
+
+# Bags can number up to 99, so they get a larger palette than other
+# categories (colors still repeat if more than 24 bags are shown at once --
+# use the Bag filter to narrow the view).
+try:
+    from plotly.colors import qualitative as _q
+    BAG_PALETTE = list(_q.Dark24)
+except Exception:
+    BAG_PALETTE = PALETTE
+
+
+def _category_color(color_col, cat, j):
+    """Color for the j-th category when coloring by color_col."""
+    if color_col == "bag_label":
+        return "#94a3b8" if cat == "No bag" else BAG_PALETTE[j % len(BAG_PALETTE)]
+    return PALETTE[j % len(PALETTE)]
+
 
 # Mold colors match the physical mold color names
 MOLD_COLORS = {
@@ -119,7 +136,7 @@ INPUT_STYLE = {
 # ---------------------------------------------------------------------------
 
 def build_scatter(df: pd.DataFrame, x_col: str, y_col: str,
-                  color_col: str, opacity: float = 0.35) -> go.Figure:
+                  color_col: str) -> go.Figure:
     """
     Build an interactive Plotly scatter plot from the explorer DataFrame.
 
@@ -160,20 +177,22 @@ def build_scatter(df: pd.DataFrame, x_col: str, y_col: str,
             y=subset[y_col],
             mode="markers",
             name=name,
-            marker=dict(color=color, size=5, opacity=opacity),
+            marker=dict(color=color, size=5, opacity=0.35),
             hovertemplate=(
                 f"{x_label}: %{{x}}<br>"
                 f"{y_label}: %{{y:.2f}} min<br>"
                 "Mold: %{customdata[1]}<br>"
                 "Operator: %{customdata[2]}<br>"
                 "Shift: %{customdata[3]}<br>"
+                "Bag: %{customdata[5]}<br>"
                 "Time: %{customdata[4]}"
                 "<extra></extra>"
             ),
             # customdata[0] = cycle_id, used to match selected points back
             # to the stored DataFrame without re-querying the database.
             customdata=subset[["cycle_id", "mold_name", "operator_name",
-                                "shift", "cycle_timestamp"]].values,
+                                "shift", "cycle_timestamp",
+                                "bag_label"]].values,
         )
 
     if color_col == "none" or color_col not in plot_df.columns:
@@ -195,7 +214,7 @@ def build_scatter(df: pd.DataFrame, x_col: str, y_col: str,
             categories = sorted(plot_df[color_col].dropna().unique())
 
         for j, cat in enumerate(categories):
-            color  = PALETTE[j % len(PALETTE)]
+            color  = _category_color(color_col, cat, j)
             subset = plot_df[plot_df[color_col] == cat]
             fig.add_trace(make_trace(subset, str(cat), color))
 
@@ -238,7 +257,23 @@ def build_scatter(df: pd.DataFrame, x_col: str, y_col: str,
 def layout():
     conn       = get_connection(DB_PATH)
     by_shift   = get_operators_by_shift(conn)
+    try:
+        bag_rows = conn.execute("""
+            SELECT bag_number, MAX(cycle_timestamp)
+            FROM cycles WHERE bag_number IS NOT NULL
+            GROUP BY bag_number ORDER BY bag_number
+        """).fetchall()
+    except Exception:
+        bag_rows = []
     conn.close()
+
+    # Show when each bag number was last seen, so a number that has come
+    # around again (a different physical bag) is easy to tell apart.
+    bag_options = [
+        {"label": f"Bag {int(b):02d}  (last cycle {str(ts)[:10]})",
+         "value": int(b)}
+        for b, ts in bag_rows
+    ]
 
     # Build operator options grouped by shift
     op_options = []
@@ -258,7 +293,35 @@ def layout():
                "fontFamily": "Inter, sans-serif"},
         children=[
 
-            navbar("Cycle Analysis"),
+            # Header
+            html.Div(style={
+                "backgroundColor": "#1e293b", "padding": "14px 28px",
+                "display": "flex", "alignItems": "center",
+                "justifyContent": "space-between",
+            }, children=[
+                html.Div([
+                    html.Span("ROCKWELL MANUFACTURING", style={
+                        "fontSize": "11px", "fontWeight": "600",
+                        "color": "#94a3b8", "letterSpacing": "0.15em",
+                        "fontFamily": "Inter, sans-serif",
+                    }),
+                    html.H1("Cycle Analysis", style={
+                        "margin": "2px 0 0 0", "fontSize": "20px",
+                        "fontWeight": "500", "color": "#f8fafc",
+                        "fontFamily": "Inter, sans-serif",
+                    }),
+                ]),
+                html.Div(style={"display": "flex", "gap": "20px"}, children=[
+                    dcc.Link("← Operator Performance", href="/",
+                             style={"color": "#94a3b8", "fontSize": "13px",
+                                    "fontFamily": "Inter, sans-serif",
+                                    "textDecoration": "none"}),
+                    dcc.Link("Operator Management →", href="/operators",
+                             style={"color": "#94a3b8", "fontSize": "13px",
+                                    "fontFamily": "Inter, sans-serif",
+                                    "textDecoration": "none"}),
+                ]),
+            ]),
 
             html.Div(style={"padding": "20px 28px"}, children=[
                 dbc.Row([
@@ -319,6 +382,20 @@ def layout():
                                 placeholder="Filter by operator(s)...",
                             ),
 
+                            html.Label("Bags", style={**LABEL,
+                                       "marginTop": "12px"}),
+                            html.Div(style={"fontSize": "11px",
+                                           "color": "#94a3b8",
+                                           "marginBottom": "6px"}, children=[
+                                "Leave blank to include all bags."
+                            ]),
+                            dcc.Dropdown(
+                                id="explorer-bags",
+                                options=bag_options,
+                                multi=True,
+                                placeholder="Filter by bag(s)...",
+                            ),
+
                             html.Label("Date Range", style={**LABEL,
                                        "marginTop": "12px"}),
                             dcc.Dropdown(
@@ -369,18 +446,6 @@ def layout():
                                     "fontSize": "13px", "color": "#334155",
                                     "lineHeight": "2", "cursor": "pointer",
                                 },
-                            ),
-                        ]),
-
-                        html.Div(style=PANEL, children=[
-                            html.Label("Point Opacity", style=LABEL),
-                            dcc.Slider(
-                                id="explorer-opacity",
-                                min=0.1, max=1.0, step=0.1,
-                                value=0.35,
-                                marks={v/10: str(round(v/10, 1))
-                                       for v in range(1, 11)},
-                                tooltip={"always_visible": False},
                             ),
                         ]),
 
@@ -581,14 +646,14 @@ def register_callbacks(app):
         State("explorer-color",        "value"),
         State("explorer-mold",         "value"),
         State("explorer-operators",    "value"),
+        State("explorer-bags",         "value"),
         State("explorer-date-start",   "date"),
         State("explorer-date-end",     "date"),
         State("explorer-options",      "value"),
-        State("explorer-opacity",      "value"),
         prevent_initial_call=True,
     )
     def run_explorer(n_clicks, y_col, x_col, color_col, mold,
-                     emp_numbers, date_start, date_end, options, opacity):
+                     emp_numbers, bag_numbers, date_start, date_end, options):
         exclude_flagged = "include_flagged" not in (options or [])
         try:
             conn = get_connection(DB_PATH)
@@ -598,6 +663,7 @@ def register_callbacks(app):
                 date_start       = date_start,
                 date_end         = date_end,
                 employee_numbers = emp_numbers or None,
+                bag_numbers      = bag_numbers or None,
                 exclude_flagged  = exclude_flagged,
             )
             conn.close()
@@ -609,8 +675,7 @@ def register_callbacks(app):
             return (build_scatter(None, x_col, y_col, color_col),
                     [], "No data found for the selected filters.", None, None)
 
-        fig        = build_scatter(df, x_col, y_col, color_col,
-                                   opacity=opacity or 0.35)
+        fig        = build_scatter(df, x_col, y_col, color_col)
         stats_rows = _build_stats_table(df, y_col, color_col)
         status     = f"{len(df):,} cycles loaded."
 
@@ -662,11 +727,9 @@ def register_callbacks(app):
         State("explorer-scatter",       "selectedData"),
         State("explorer-data-store",    "data"),
         State("explorer-axis-store",    "data"),
-        State("explorer-opacity",       "value"),
         prevent_initial_call=True,
     )
-    def export_pdf(n_clicks, current_fig, selected_data, df_json, axis_data,
-                   opacity):
+    def export_pdf(n_clicks, current_fig, selected_data, df_json, axis_data):
         if not df_json or not axis_data:
             return None
         try:
@@ -676,16 +739,9 @@ def register_callbacks(app):
             import matplotlib.pyplot as plt
 
             df      = pd.read_json(io.StringIO(df_json), orient="split")
-            # cycle_timestamp comes back from JSON as integer nanoseconds;
-            # convert it explicitly so matplotlib renders dates correctly.
-            if "cycle_timestamp" in df.columns:
-                df["cycle_timestamp"] = pd.to_datetime(
-                    df["cycle_timestamp"], unit="ms", errors="coerce"
-                )
             y_col   = axis_data.get("y", "cycle_time")
             x_col   = axis_data.get("x", "hour_of_day")
             color_col = axis_data.get("color", "none")
-            alpha   = float(opacity) if opacity is not None else 0.35
 
             # Determine which rows to use
             if selected_data and selected_data.get("points"):
@@ -708,13 +764,13 @@ def register_callbacks(app):
 
             if color_col == "none" or color_col not in plot_df.columns:
                 ax.scatter(plot_df[x_col], plot_df[y_col],
-                           color="#2563eb", s=10, alpha=alpha)
+                           color="#2563eb", s=10, alpha=0.35)
             elif color_col == "mold_name":
                 for mold in sorted(plot_df["mold_name"].dropna().unique()):
                     sub   = plot_df[plot_df["mold_name"] == mold]
                     color = MOLD_COLORS.get(mold, "#64748b")
                     ax.scatter(sub[x_col], sub[y_col],
-                               color=color, s=10, alpha=alpha, label=mold)
+                               color=color, s=10, alpha=0.35, label=mold)
                 ax.legend(fontsize=8)
             else:
                 categories = ([d for d in DAY_ORDER
@@ -724,52 +780,14 @@ def register_callbacks(app):
                 for j, cat in enumerate(categories):
                     sub = plot_df[plot_df[color_col] == cat]
                     ax.scatter(sub[x_col], sub[y_col],
-                               color=PALETTE[j % len(PALETTE)],
-                               s=10, alpha=alpha, label=str(cat))
-                ax.legend(fontsize=8)
+                               color=_category_color(color_col, cat, j),
+                               s=10, alpha=0.35, label=str(cat))
+                ax.legend(fontsize=8, ncol=2 if len(categories) > 12 else 1)
 
             ax.set_xlabel(x_label)
             ax.set_ylabel(y_label)
             ax.set_title(f"{y_label} vs {x_label}")
             ax.grid(True, color="#e2e8f0", linewidth=0.5)
-
-            # For datetime axes use range-aware tick density
-            if x_col == "cycle_timestamp":
-                import matplotlib.dates as mdates
-
-                date_range = plot_df[x_col].max() - plot_df[x_col].min()
-                days = date_range.total_seconds() / 86400
-
-                if days <= 3:
-                    # Up to 3 days: tick every 3 hours
-                    locator   = mdates.HourLocator(byhour=range(0, 24, 3))
-                    formatter = mdates.DateFormatter("%m-%d %H:%M")
-                elif days <= 14:
-                    # Up to 2 weeks: tick every 12 hours
-                    locator   = mdates.HourLocator(byhour=[0, 12])
-                    formatter = mdates.DateFormatter("%m-%d %H:%M")
-                elif days <= 60:
-                    # Up to 2 months: daily ticks
-                    locator   = mdates.DayLocator(interval=2)
-                    formatter = mdates.DateFormatter("%b %d")
-                elif days <= 365:
-                    # Up to a year: weekly ticks
-                    locator   = mdates.WeekdayLocator(byweekday=0)
-                    formatter = mdates.DateFormatter("%b %d")
-                else:
-                    # More than a year: monthly ticks
-                    locator   = mdates.MonthLocator()
-                    formatter = mdates.DateFormatter("%b %Y")
-
-                ax.xaxis.set_major_locator(locator)
-                ax.xaxis.set_major_formatter(formatter)
-                fig.autofmt_xdate(rotation=30, ha="right")
-            else:
-                fig.canvas.draw()
-                if len(ax.get_xticklabels()) > 8:
-                    plt.setp(ax.get_xticklabels(), rotation=45,
-                             ha="right", rotation_mode="anchor", fontsize=8)
-
             fig.tight_layout()
 
             tmp_img = tempfile.NamedTemporaryFile(suffix=".png", delete=False)

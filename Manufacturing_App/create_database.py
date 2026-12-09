@@ -267,7 +267,12 @@ def create_database(db_path: str = DB_PATH):
             -- lifetime counts that are correct across resets and repairs.
             bag_number          INTEGER,
             bag_cycles_raw      INTEGER,
-            bag_days_raw        INTEGER
+            bag_days_raw        INTEGER,
+            -- Recalculated by clean_mold_data.py (recompute_bag_lifetime):
+            -- lifetime cycles and in-service days for this physical bag,
+            -- correct across repairs, offline gaps and mold changes.
+            bag_cycles_calc     INTEGER,
+            bag_days_calc       REAL
         )
     """)
     cursor.execute("""
@@ -300,8 +305,11 @@ def create_database(db_path: str = DB_PATH):
     # the true lifetime cycle count by detecting those resets and carrying
     # forward the prior total as cumulative_offset.
     #
-    # Lifetime cycles for any cycle row =
-    #   cumulative_offset + (cycles.bag_cycles_raw - raw_start_value)
+    # The per-cycle lifetime values are stored directly on cycles as
+    # bag_cycles_calc / bag_days_calc (recalculated from the cycles
+    # themselves, not from the PLC counters). This table is rebuilt on every
+    # cleaning run as a summary of service periods: cumulative_offset is the
+    # lifetime cycle count before the period began.
     #
     # bag_number rolls over from 99 back to 1 every ~2-3 years. A gap of more
     # than BAG_ROLLOVER_MONTHS (12) between periods with the same bag_number

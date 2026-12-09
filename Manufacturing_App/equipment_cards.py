@@ -35,9 +35,16 @@ BAG_REUSE_AFTER_DAYS = 548
 # Seen in the data within this many days -> "In service".
 BAG_ACTIVE_WITHIN_DAYS = 30
 
+# Repairs take at most about a month, so a bag idle longer than this is
+# treated as retired rather than out for repair. Its number stays reserved
+# until BAG_REUSE_AFTER_DAYS (see above) -- that wait protects the bag
+# tracking, it doesn't mean the bag might come back.
+BAG_OFFLINE_MAX_DAYS = 60
+
 ST_AVAILABLE = "Available"
 ST_ACTIVE    = "In service"
 ST_OFFLINE   = "Offline (repair?)"
+ST_RETIRED   = "Retired (number reserved)"
 ST_PENDING   = "Issued, awaiting first cycle"
 
 
@@ -78,7 +85,8 @@ def _query(conn, sql, params=()):
 def get_bag_status(conn, now=None) -> list[dict]:
     """
     Status of every bag number 1-99, as a list of dicts:
-    number, id_string, status, last_seen, issued_at, idle_days.
+    number, id_string, status, last_seen, issued_at, idle_days,
+    available_on (date the number frees up, blank if already available).
     """
     now = now or dt.datetime.now()
 
@@ -114,8 +122,15 @@ def get_bag_status(conn, now=None) -> list[dict]:
             status = ST_PENDING
         elif idle_days <= BAG_ACTIVE_WITHIN_DAYS:
             status = ST_ACTIVE
-        else:
+        elif idle_days <= BAG_OFFLINE_MAX_DAYS:
             status = ST_OFFLINE
+        else:
+            status = ST_RETIRED
+
+        available_on = ""
+        if status != ST_AVAILABLE and last_touch is not None:
+            available_on = (last_touch + dt.timedelta(
+                days=BAG_REUSE_AFTER_DAYS + 1)).strftime("%Y-%m-%d")
 
         rows.append({
             "number":    n,
@@ -124,6 +139,7 @@ def get_bag_status(conn, now=None) -> list[dict]:
             "last_seen": last_seen.strftime("%Y-%m-%d") if last_seen else "",
             "issued_at": issued_at.strftime("%Y-%m-%d") if issued_at else "",
             "idle_days": idle_days if idle_days is not None else "",
+            "available_on": available_on,
         })
     return rows
 

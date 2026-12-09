@@ -530,143 +530,185 @@ def lookup_bag_data(cursor, mold_name, cycle_timestamp_str):
 
 
 # ---------------------------------------------------------------------------
-# bag_usage validation
+# Bag lifetime recalculation
 #
-# Runs after all cycles for a mold are written. Walks every (bag_number,
-# mold_name) combination in chronological order and builds or updates
-# bag_usage periods. Detects counter resets by checking if bag_cycles_raw
-# decreases from one cycle to the next. A gap of more than
-# BAG_ROLLOVER_MONTHS between periods with the same bag_number means the
-# number has rolled over and we are looking at a new physical bag.
+# The PLC's own bag counters are unreliable when a bag is taken offline for
+# repair and later returns (counters reset, restart, or keep counting
+# through the downtime). So bag usage is recalculated here from the cycles
+# themselves, per physical bag, across all molds:
+#
+#   bag_cycles_calc -- completed cycles this physical bag has run, up to and
+#                      including this one (each cycle adds one).
+#   bag_days_calc   -- days in service up to this cycle: elapsed time between
+#                      the bag's consecutive cycles, EXCLUDING any gap of
+#                      BAG_OFFLINE_GAP_DAYS or more (bag out for repair or
+#                      the line idle).
+#
+# Tracking is by bag number only: a bag that moves to a different mold
+# continues its totals. A gap of BAG_ROLLOVER_MONTHS or more between
+# cycles with the same bag number means the number has come around again
+# and this is a new physical bag, so totals restart.
+#
+# Bags already mid-life when the data begins (first cycle in the database)
+# start from the PLC's counters instead of zero, since that is the only
+# information available for them.
+#
+# bag_usage is rebuilt each run as a summary of "periods": stretches of
+# continuous service, split at a new physical bag, an offline gap, a PLC
+# counter reset, or a change of mold.
 # ---------------------------------------------------------------------------
 
-BAG_ROLLOVER_MONTHS = 12
+BAG_ROLLOVER_MONTHS  = 12
+BAG_OFFLINE_GAP_DAYS = 7
 
 
-def update_bag_usage(cursor, mold_name):
+def ensure_bag_calc_columns(cursor):
+    """Add the recalculated bag columns to an existing cycles table."""
+    cols = {r[1] for r in cursor.execute("PRAGMA table_info(cycles)")}
+    for name, typ in (("bag_cycles_calc", "INTEGER"),
+                      ("bag_days_calc",   "REAL")):
+        if name not in cols:
+            cursor.execute(f"ALTER TABLE cycles ADD COLUMN {name} {typ}")
+
+
+def recompute_bag_lifetime(cursor):
     """
-    Rebuild bag_usage periods for all bags that have appeared on this mold.
-
-    Uses INSERT OR IGNORE for periods that already exist (matched on
-    bag_number + period_start) so this is safe to re-run without creating
-    duplicates. Updates period_end on periods that have now closed.
+    Recalculate bag_cycles_calc / bag_days_calc for every cycle that has a
+    bag number, and rebuild bag_usage. Idempotent; safe to re-run.
+    Returns a summary dict.
     """
-    # Load all cycles for this mold that have bag data, ordered by time
+    ensure_bag_calc_columns(cursor)
+
+    cursor.execute("SELECT MIN(cycle_timestamp), MAX(cycle_timestamp) FROM cycles")
+    data_start_s, data_end_s = cursor.fetchone()
+    if not data_start_s:
+        return {"bags": 0, "generations": 0, "periods": 0}
+    data_start = dt.datetime.fromisoformat(data_start_s)
+    data_end   = dt.datetime.fromisoformat(data_end_s)
+
     cursor.execute("""
-        SELECT id, cycle_timestamp, bag_number, bag_cycles_raw
+        SELECT id, mold_name, cycle_timestamp, bag_number,
+               bag_cycles_raw, bag_days_raw
         FROM cycles
-        WHERE mold_name = ?
-          AND bag_number IS NOT NULL
-          AND bag_cycles_raw IS NOT NULL
-        ORDER BY cycle_timestamp ASC
-    """, (mold_name,))
+        WHERE bag_number IS NOT NULL
+        ORDER BY bag_number, cycle_timestamp, id
+    """)
     rows = cursor.fetchall()
 
-    if not rows:
-        return 0
+    updates      = []      # (bag_cycles_calc, bag_days_calc, id)
+    periods      = []      # bag_usage rows
+    mismatches   = []      # periods where the PLC counter disagrees
+    n_bags = n_gens = n_offline = n_resets = 0
 
-    # Group by bag_number
-    from collections import defaultdict
-    by_bag = defaultdict(list)
-    for cycle_id, ts, bag_num, bag_raw in rows:
-        by_bag[bag_num].append((cycle_id, ts, bag_raw))
+    for bag_number, grp in groupby(rows, key=lambda r: r[3]):
+        cycles = list(grp)
+        n_bags += 1
+        seen_gen_for_bag = 0
 
-    periods_written = 0
+        prev_ts = prev_raw = prev_mold = None
+        count = 0
+        days  = 0.0
+        per   = None     # current period accumulator
 
-    for bag_number, cycles in by_bag.items():
-        # Sort chronologically (should already be, but be safe)
-        cycles.sort(key=lambda r: r[1])
+        def close_period(per, end_ts):
+            if per is None:
+                return
+            per["period_end"] = end_ts
+            periods.append(per)
+            if (per["raw_first"] is not None and per["raw_last"] is not None):
+                plc_n = per["raw_last"] - per["raw_first"] + 1
+                if abs(plc_n - per["n"]) > max(5, 0.05 * per["n"]):
+                    mismatches.append((bag_number, per["period_start"],
+                                       per["n"], plc_n))
 
-        # Walk cycles and detect period boundaries
-        # A new period starts when:
-        #   - bag_cycles_raw decreases (reset after repair)
-        #   - gap from previous cycle > BAG_ROLLOVER_MONTHS (new physical bag)
-        period_start_ts  = cycles[0][1]
-        raw_start        = cycles[0][2]
-        cumulative       = 0
-        is_reset         = 0
-        prev_raw         = cycles[0][2]
-        prev_ts          = cycles[0][1]
+        for cycle_id, mold, ts_s, _bag, raw_c, raw_d in cycles:
+            ts = dt.datetime.fromisoformat(ts_s)
 
-        # Fetch existing cumulative offset for this bag's latest period
-        # so we don't overwrite manually corrected values
-        cursor.execute("""
-            SELECT cumulative_offset, raw_start_value
-            FROM bag_usage
-            WHERE bag_number = ?
-              AND period_start = ?
-        """, (bag_number, period_start_ts))
-        existing = cursor.fetchone()
-        if existing:
-            cumulative = existing[0]
-            raw_start  = existing[1]
+            new_gen = offline = reset = mold_change = False
+            if prev_ts is None:
+                new_gen = True
+            else:
+                months_gap = ((ts.year - prev_ts.year) * 12
+                              + (ts.month - prev_ts.month))
+                gap_days = (ts - prev_ts).total_seconds() / 86400
+                new_gen     = months_gap >= BAG_ROLLOVER_MONTHS
+                offline     = (not new_gen) and gap_days >= BAG_OFFLINE_GAP_DAYS
+                reset       = (raw_c is not None and prev_raw is not None
+                               and raw_c < prev_raw)
+                mold_change = mold != prev_mold
 
-        for j, (cycle_id, ts, raw_val) in enumerate(cycles):
-            if j == 0:
-                continue
-
-            # Check for rollover (new physical bag)
-            prev_dt = dt.datetime.fromisoformat(prev_ts)
-            curr_dt = dt.datetime.fromisoformat(ts)
-            months_gap = (
-                (curr_dt.year - prev_dt.year) * 12
-                + (curr_dt.month - prev_dt.month)
-            )
-
-            reset_detected = (raw_val < prev_raw) or (raw_val == 0 and prev_raw > 0)
-            rollover       = months_gap >= BAG_ROLLOVER_MONTHS
-
-            if reset_detected or rollover:
-                # Close the current period
-                cursor.execute("""
-                    INSERT OR IGNORE INTO bag_usage
-                        (bag_number, mold_name, period_start, period_end,
-                         cumulative_offset, raw_start_value, is_reset)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                """, (bag_number, mold_name, period_start_ts, prev_ts,
-                      cumulative, raw_start, is_reset))
-                if cursor.rowcount == 0:
-                    # Period already exists -- update period_end
-                    cursor.execute("""
-                        UPDATE bag_usage SET period_end = ?
-                        WHERE bag_number = ? AND period_start = ?
-                    """, (prev_ts, bag_number, period_start_ts))
-
-                # Compute cumulative offset for new period
-                if rollover:
-                    # New physical bag -- reset lifetime total
-                    cumulative = 0
+            if new_gen:
+                n_gens += 1
+                seen_gen_for_bag += 1
+                count = 0
+                days  = 0.0
+                # Bag already mid-life when the data begins: start from the
+                # PLC counters (only source available).
+                if (seen_gen_for_bag == 1
+                        and (ts.year - data_start.year) * 12
+                            + (ts.month - data_start.month) < BAG_ROLLOVER_MONTHS):
+                    if raw_c is not None and raw_c > 1:
+                        count = int(raw_c) - 1
+                    if raw_d is not None and raw_d > 0:
+                        days = float(raw_d)
+            else:
+                if offline:
+                    n_offline += 1
                 else:
-                    # Repair return -- carry forward lifetime total
-                    cumulative = cumulative + (prev_raw - raw_start)
+                    days += gap_days
+                if reset:
+                    n_resets += 1
 
-                period_start_ts = ts
-                raw_start       = raw_val
-                is_reset        = 0 if rollover else 1
-                periods_written += 1
+            count += 1
 
-            prev_raw = raw_val
-            prev_ts  = ts
+            if new_gen or offline or reset or mold_change:
+                close_period(per, prev_ts.isoformat() if prev_ts else None)
+                per = {
+                    "bag_number": bag_number, "mold_name": mold,
+                    "period_start": ts_s, "period_end": None,
+                    "cumulative_offset": count - 1,
+                    "raw_start_value": int(raw_c) if raw_c is not None else 0,
+                    "is_reset": 1 if (not new_gen and (offline or reset)) else 0,
+                    "n": 0, "raw_first": None, "raw_last": None,
+                }
+            per["n"] += 1
+            if raw_c is not None:
+                if per["raw_first"] is None:
+                    per["raw_first"] = int(raw_c)
+                per["raw_last"] = int(raw_c)
 
-        # Write or update the final (current) open period
-        cursor.execute("""
-            INSERT OR IGNORE INTO bag_usage
-                (bag_number, mold_name, period_start, period_end,
-                 cumulative_offset, raw_start_value, is_reset)
-            VALUES (?, ?, ?, NULL, ?, ?, ?)
-        """, (bag_number, mold_name, period_start_ts,
-              cumulative, raw_start, is_reset))
-        if cursor.rowcount == 0:
-            cursor.execute("""
-                UPDATE bag_usage
-                SET period_end = NULL,
-                    cumulative_offset = ?,
-                    raw_start_value = ?
-                WHERE bag_number = ? AND period_start = ?
-            """, (cumulative, raw_start, bag_number, period_start_ts))
-        periods_written += 1
+            updates.append((count, round(days, 2), cycle_id))
+            prev_ts, prev_raw, prev_mold = ts, raw_c, mold
 
-    return periods_written
+        # Final period: still open if the bag is currently running
+        last_ts = prev_ts
+        still_running = (data_end - last_ts).total_seconds() / 86400 < BAG_OFFLINE_GAP_DAYS
+        close_period(per, None if still_running else last_ts.isoformat())
+
+    # Write results
+    cursor.execute("""
+        UPDATE cycles SET bag_cycles_calc = NULL, bag_days_calc = NULL
+        WHERE bag_number IS NULL
+          AND (bag_cycles_calc IS NOT NULL OR bag_days_calc IS NOT NULL)
+    """)
+    cursor.executemany(
+        "UPDATE cycles SET bag_cycles_calc = ?, bag_days_calc = ? WHERE id = ?",
+        updates)
+
+    cursor.execute("DELETE FROM bag_usage")
+    cursor.executemany("""
+        INSERT INTO bag_usage
+            (bag_number, mold_name, period_start, period_end,
+             cumulative_offset, raw_start_value, is_reset)
+        VALUES (:bag_number, :mold_name, :period_start, :period_end,
+                :cumulative_offset, :raw_start_value, :is_reset)
+    """, periods)
+
+    return {
+        "bags": n_bags, "generations": n_gens, "periods": len(periods),
+        "offline_gaps": n_offline, "counter_resets": n_resets,
+        "cycles_updated": len(updates), "mismatches": mismatches,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -861,9 +903,6 @@ def process_mold(mold_name, conn):
             print(f"  [{mold_name}]   Error was: {type(e).__name__}: {e}")
             print(f"  [{mold_name}]   Skipping this cycle and continuing...")
 
-    print(f"  [{mold_name}] Updating bag usage periods...")
-    bag_periods = update_bag_usage(cursor, mold_name)
-
     print(f"  [{mold_name}] Writing changes to database...")
     mark_raw_processed(cursor, all_raw_ids)
     conn.commit()
@@ -873,7 +912,6 @@ def process_mold(mold_name, conn):
     print(f"    Cycles skipped (already existed): {cycles_skipped}")
     print(f"    Cycles errored (skipped): {cycles_errored}")
     print(f"    Presence rows written: {presence_written}")
-    print(f"    Bag usage periods: {bag_periods}")
     if unresolved_ops > 0:
         print(f"    Unresolved operator lookups: {unresolved_ops} "
               f"(unique numbers: {sorted(unresolved_set)})")
@@ -916,6 +954,29 @@ def run_cleaning(db_path=DB_PATH):
             print(f"  [{mold_name}] ERROR -- {e}")
             errors.append((mold_name, str(e)))
             conn.rollback()
+
+    print("\n--- Recalculating bag lifetime usage (all molds) ---")
+    try:
+        cur = conn.cursor()
+        info = recompute_bag_lifetime(cur)
+        conn.commit()
+        print(f"  Bags: {info['bags']}   physical bags (generations): "
+              f"{info['generations']}   periods: {info['periods']}")
+        print(f"  Cycles updated: {info.get('cycles_updated', 0)}   "
+              f"offline gaps (>= {BAG_OFFLINE_GAP_DAYS} d): "
+              f"{info.get('offline_gaps', 0)}   PLC counter resets: "
+              f"{info.get('counter_resets', 0)}")
+        mm = info.get("mismatches", [])
+        if mm:
+            print(f"  {len(mm)} period(s) where the PLC counter disagrees "
+                  f"with the cycle count (showing up to 10):")
+            for bag, start, n, plc_n in mm[:10]:
+                print(f"    bag {bag} from {start[:10]}: "
+                      f"{n} cycles counted vs PLC span {plc_n}")
+    except Exception as e:
+        print(f"  ERROR recalculating bag usage -- {e}")
+        errors.append(("bag lifetime", str(e)))
+        conn.rollback()
 
     conn.close()
 
