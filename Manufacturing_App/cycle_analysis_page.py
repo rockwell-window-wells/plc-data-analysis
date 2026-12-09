@@ -15,14 +15,16 @@ import io
 import tempfile
 import os
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
 import dash
-from dash import dcc, html, dash_table, Input, Output, State
+from dash import dcc, html, dash_table, Input, Output, State, ctx
 import dash_bootstrap_components as dbc
 
 from analytics import get_connection, get_cycles_for_explorer, get_operators_by_shift
+import fit_tools as ft
 
 import yaml
 from nav import navbar
@@ -252,6 +254,143 @@ def build_scatter(df: pd.DataFrame, x_col: str, y_col: str,
 
 
 # ---------------------------------------------------------------------------
+# Fits (regression / moving average) -- computation lives in fit_tools.py
+# ---------------------------------------------------------------------------
+
+FIT_TYPE_OPTIONS = [
+    {"label": "None",       "value": "none"},
+    {"label": "Linear",     "value": "linear"},
+    {"label": "Polynomial", "value": "poly"},
+]
+FIT_FACTOR_OPTIONS = [{"label": f" {v[0]}", "value": k}
+                      for k, v in ft.FACTORS.items()]
+MA_MODE_OPTIONS = [
+    {"label": "points",                          "value": "points"},
+    {"label": "X units (days on a date axis)",   "value": "x"},
+]
+FIT_TABLE_COLUMNS = ["Group", "Fit", "N", "R²", "Adj R²", "Term",
+                     "Coefficient", "Std Err", "p-value"]
+
+OVERALL_REG_COLOR = "#0f172a"
+OVERALL_MA_COLOR  = "#475569"
+
+
+def _fit_cfg(fit_type, degree, extras, ma_on, ma_window, ma_mode, scopes):
+    """Collect the fit controls into the dict fit_tools expects."""
+    try:
+        degree = max(2, min(int(degree or 2), 6))
+    except (TypeError, ValueError):
+        degree = 2
+    try:
+        window = float(ma_window) if ma_window else 50.0
+        if window <= 0:
+            window = 50.0
+    except (TypeError, ValueError):
+        window = 50.0
+    return {
+        "regression": fit_type or "none",
+        "degree":     degree,
+        "extras":     list(extras or []),
+        "ma":         "ma" in (ma_on or []),
+        "ma_window":  window,
+        "ma_mode":    ma_mode or "points",
+        "scopes":     list(scopes or ["overall"]) or ["overall"],
+    }
+
+
+def _color_map(df: pd.DataFrame, x_col: str, y_col: str,
+               color_col: str) -> dict:
+    """category -> color, matching the colors build_scatter gave the points."""
+    if df is None or df.empty or color_col in (None, "none") \
+            or color_col not in df.columns:
+        return {}
+    plot_df = df.dropna(subset=[x_col, y_col])
+    if color_col == "mold_name":
+        return {m: MOLD_COLORS.get(m, "#64748b")
+                for m in plot_df["mold_name"].dropna().unique()}
+    if color_col == "day_name":
+        cats = [d for d in DAY_ORDER if d in plot_df[color_col].unique()]
+    else:
+        cats = sorted(plot_df[color_col].dropna().unique())
+    return {str(c): _category_color(color_col, c, j)
+            for j, c in enumerate(cats)}
+
+
+def _fit_style(fit, cmap):
+    """(color, dash, width) for one fit line."""
+    if fit["group"] is None:
+        color = OVERALL_REG_COLOR if fit["kind"] == "reg" else OVERALL_MA_COLOR
+    else:
+        color = cmap.get(fit["group"], "#334155")
+    if fit["kind"] == "reg":
+        return color, "solid", 3
+    return color, "dash", 2.5
+
+
+def _fit_legend_name(fit):
+    if fit["kind"] == "reg" and fit.get("r2") is not None \
+            and np.isfinite(fit["r2"]):
+        return f"{fit['label']}  (R²={fit['r2']:.3f})"
+    return fit["label"]
+
+
+def add_fit_traces(fig: go.Figure, fits: list, cmap: dict) -> None:
+    for fit in fits:
+        color, dash_, width = _fit_style(fit, cmap)
+        name = _fit_legend_name(fit)
+        fig.add_trace(go.Scatter(
+            x=fit["x"], y=fit["y"], mode="lines", name=name,
+            line=dict(color=color, width=width, dash=dash_),
+            hovertemplate=f"{name}<br>%{{x}}<br>%{{y:.2f}}<extra></extra>",
+        ))
+
+
+def _fit_table_rows(rows: list) -> list:
+    """Round for display / CSV; NaN -> None."""
+    out = []
+    for r in rows:
+        row = {}
+        for c in FIT_TABLE_COLUMNS:
+            v = r.get(c)
+            if isinstance(v, (float, np.floating)):
+                v = float(f"{v:.6g}") if np.isfinite(v) else None
+            elif isinstance(v, (np.integer,)):
+                v = int(v)
+            row[c] = v
+        out.append(row)
+    return out
+
+
+def build_figure(df, x_col, y_col, color_col, cfg):
+    """Scatter plus any requested fits. Returns (fig, fit_rows, notes)."""
+    fig = build_scatter(df, x_col, y_col, color_col)
+    if df is None or df.empty:
+        return fig, [], []
+    fits, rows, notes = ft.compute_fits(df, x_col, y_col, color_col, cfg)
+    if fits:
+        add_fit_traces(fig, fits, _color_map(df, x_col, y_col, color_col))
+    return fig, _fit_table_rows(rows), notes
+
+
+def _load_df(df_json: str) -> pd.DataFrame:
+    """Rebuild the explorer DataFrame from the stored JSON."""
+    df = pd.read_json(io.StringIO(df_json), orient="split",
+                      convert_dates=False)
+    if "cycle_timestamp" in df.columns:
+        df["cycle_timestamp"] = pd.to_datetime(df["cycle_timestamp"],
+                                               format="ISO8601")
+    return df
+
+
+_EXPORT_BTN = {
+    "padding": "5px 14px", "backgroundColor": "#ffffff",
+    "color": "#2563eb", "border": "1px solid #2563eb",
+    "borderRadius": "5px", "fontFamily": "Inter, sans-serif",
+    "fontSize": "12px", "fontWeight": "600", "cursor": "pointer",
+}
+
+
+# ---------------------------------------------------------------------------
 # Layout
 # ---------------------------------------------------------------------------
 
@@ -326,6 +465,90 @@ def layout():
                                 options=COLOR_OPTIONS,
                                 value="none",
                                 clearable=False,
+                            ),
+                        ]),
+
+                        # Trend lines (regression / moving average)
+                        html.Div(className="panel", children=[
+                            html.Label("Regression", style=LABEL),
+                            dcc.Dropdown(
+                                id="explorer-fit-type",
+                                options=FIT_TYPE_OPTIONS,
+                                value="none",
+                                clearable=False,
+                            ),
+                            html.Label("Polynomial degree", style={
+                                **LABEL, "marginTop": "10px"}),
+                            dcc.Input(
+                                id="explorer-fit-degree", type="number",
+                                min=2, max=6, step=1, value=2,
+                                debounce=True, style=INPUT_STYLE,
+                            ),
+                            html.Label("Adjust for (multiple regression)",
+                                       style={**LABEL, "marginTop": "10px"}),
+                            html.Div("Optional. Each box ticked is added to "
+                                     "the model; the line shows the X effect "
+                                     "with the others held at their average.",
+                                     style={"fontSize": "11px",
+                                            "color": "#94a3b8",
+                                            "marginBottom": "4px"}),
+                            dcc.Checklist(
+                                id="explorer-fit-extras",
+                                options=FIT_FACTOR_OPTIONS,
+                                value=[],
+                                inputStyle={"marginRight": "4px"},
+                                labelStyle={
+                                    "display": "block", "fontSize": "12px",
+                                    "color": "#334155", "lineHeight": "1.8",
+                                    "cursor": "pointer",
+                                },
+                            ),
+
+                            html.Label("Moving Average", style={
+                                **LABEL, "marginTop": "12px"}),
+                            dcc.Checklist(
+                                id="explorer-ma-on",
+                                options=[{"label": " Show moving average",
+                                          "value": "ma"}],
+                                value=[],
+                                inputStyle={"marginRight": "6px"},
+                                labelStyle={"fontSize": "13px",
+                                            "color": "#334155",
+                                            "cursor": "pointer"},
+                            ),
+                            html.Div(style={"display": "flex", "gap": "6px",
+                                            "marginTop": "6px"}, children=[
+                                dcc.Input(
+                                    id="explorer-ma-window", type="number",
+                                    min=1, step=1, value=50, debounce=True,
+                                    style={**INPUT_STYLE, "width": "70px"},
+                                ),
+                                html.Div(style={"flex": "1"}, children=[
+                                    dcc.Dropdown(
+                                        id="explorer-ma-mode",
+                                        options=MA_MODE_OPTIONS,
+                                        value="points", clearable=False,
+                                    ),
+                                ]),
+                            ]),
+
+                            html.Label("Fit To", style={
+                                **LABEL, "marginTop": "12px"}),
+                            dcc.Checklist(
+                                id="explorer-fit-scope",
+                                options=[
+                                    {"label": " All data (one fit)",
+                                     "value": "overall"},
+                                    {"label": " Each Color By group",
+                                     "value": "group"},
+                                ],
+                                value=["overall"],
+                                inputStyle={"marginRight": "6px"},
+                                labelStyle={"display": "block",
+                                            "fontSize": "13px",
+                                            "color": "#334155",
+                                            "lineHeight": "1.9",
+                                            "cursor": "pointer"},
                             ),
                         ]),
 
@@ -472,22 +695,19 @@ def layout():
                                         },
                                     ),
                                 ]),
-                                html.Button(
-                                    "Export Report PDF",
-                                    id="explorer-export-btn",
-                                    style={
-                                        "padding": "5px 14px",
-                                        "backgroundColor": "#ffffff",
-                                        "color": "#2563eb",
-                                        "border": "1px solid #2563eb",
-                                        "borderRadius": "5px",
-                                        "fontFamily": "Inter, sans-serif",
-                                        "fontSize": "12px",
-                                        "fontWeight": "600",
-                                        "cursor": "pointer",
-                                    },
-                                ),
+html.Div(style={"display": "flex", "gap": "8px"}, children=[
+                                    html.Button("Stats CSV",
+                                                id="explorer-stats-csv-btn",
+                                                style=_EXPORT_BTN),
+                                    html.Button("Data CSV",
+                                                id="explorer-data-csv-btn",
+                                                style=_EXPORT_BTN),
+                                    html.Button("Export Report PDF",
+                                                id="explorer-export-btn",
+                                                style=_EXPORT_BTN),
+                                ]),
                                 dcc.Download(id="explorer-pdf-download"),
+                                dcc.Download(id="explorer-csv-download"),
                             ]),
                             dash_table.DataTable(
                                 id="explorer-stats-table",
@@ -517,6 +737,54 @@ def layout():
                                 }],
                                 sort_action="native",
                                 page_size=15,
+                            ),
+                        ]),
+
+                        html.Div(className="panel", children=[
+                            html.Div(style={
+                                "display": "flex",
+                                "justifyContent": "space-between",
+                                "alignItems": "center",
+                                "marginBottom": "8px",
+                            }, children=[
+                                html.Label("Fit Results", style={
+                                    **LABEL, "marginBottom": "0"}),
+                                html.Button("Fit Results CSV",
+                                            id="explorer-fits-csv-btn",
+                                            style=_EXPORT_BTN),
+                            ]),
+                            html.Div(id="explorer-fit-notes", style={
+                                "fontSize": "12px", "color": "#64748b",
+                                "marginBottom": "8px",
+                            }, children="Choose a regression or moving "
+                                        "average to see results here."),
+                            dash_table.DataTable(
+                                id="explorer-fit-table",
+                                columns=[{"name": c, "id": c}
+                                         for c in FIT_TABLE_COLUMNS],
+                                data=[],
+                                style_table={"overflowX": "auto"},
+                                style_header={
+                                    "backgroundColor": "#f1f5f9",
+                                    "color": "#475569", "fontWeight": "600",
+                                    "fontSize": "12px",
+                                    "border": "1px solid #e2e8f0",
+                                    "padding": "8px 10px",
+                                },
+                                style_cell={
+                                    "backgroundColor": "#ffffff",
+                                    "color": "#1e293b", "fontSize": "12px",
+                                    "border": "1px solid #e2e8f0",
+                                    "padding": "6px 10px",
+                                    "textAlign": "left",
+                                    "fontFamily": "Inter, sans-serif",
+                                },
+                                style_data_conditional=[{
+                                    "if": {"row_index": "odd"},
+                                    "backgroundColor": "#f8fafc",
+                                }],
+                                sort_action="native",
+                                page_size=20,
                             ),
                         ]),
                     ]),
@@ -613,6 +881,8 @@ def register_callbacks(app):
         Output("explorer-status",      "children"),
         Output("explorer-data-store",  "data"),
         Output("explorer-axis-store",  "data"),
+        Output("explorer-fit-table",   "data"),
+        Output("explorer-fit-notes",   "children"),
         Input("explorer-run-btn",      "n_clicks"),
         State("explorer-y",            "value"),
         State("explorer-x",            "value"),
@@ -623,11 +893,22 @@ def register_callbacks(app):
         State("explorer-date-start",   "date"),
         State("explorer-date-end",     "date"),
         State("explorer-options",      "value"),
+        State("explorer-fit-type",     "value"),
+        State("explorer-fit-degree",   "value"),
+        State("explorer-fit-extras",   "value"),
+        State("explorer-ma-on",        "value"),
+        State("explorer-ma-window",    "value"),
+        State("explorer-ma-mode",      "value"),
+        State("explorer-fit-scope",    "value"),
         prevent_initial_call=True,
     )
     def run_explorer(n_clicks, y_col, x_col, color_col, mold,
-                     emp_numbers, bag_numbers, date_start, date_end, options):
+                     emp_numbers, bag_numbers, date_start, date_end, options,
+                     fit_type, fit_degree, fit_extras, ma_on, ma_window,
+                     ma_mode, fit_scope):
         exclude_flagged = "include_flagged" not in (options or [])
+        fit_cfg = _fit_cfg(fit_type, fit_degree, fit_extras, ma_on,
+                           ma_window, ma_mode, fit_scope)
         try:
             conn = get_connection(DB_PATH)
             df   = get_cycles_for_explorer(
@@ -642,20 +923,101 @@ def register_callbacks(app):
             conn.close()
         except Exception as e:
             return (build_scatter(None, x_col, y_col, color_col),
-                    [], f"Database error: {e}", None, None)
+                    [], f"Database error: {e}", None, None, [], "")
 
         if df.empty:
             return (build_scatter(None, x_col, y_col, color_col),
-                    [], "No data found for the selected filters.", None, None)
+                    [], "No data found for the selected filters.",
+                    None, None, [], "")
 
-        fig        = build_scatter(df, x_col, y_col, color_col)
+        fig, fit_rows, notes = build_figure(df, x_col, y_col, color_col,
+                                            fit_cfg)
         stats_rows = _build_stats_table(df, y_col, color_col)
         status     = f"{len(df):,} cycles loaded."
 
         df_json   = df.to_json(date_format="iso", orient="split")
-        axis_data = {"x": x_col, "y": y_col, "color": color_col}
+        axis_data = {"x": x_col, "y": y_col, "color": color_col,
+                     "fit_cfg": fit_cfg}
 
-        return fig, stats_rows, status, df_json, axis_data
+        return (fig, stats_rows, status, df_json, axis_data,
+                fit_rows, " ".join(notes))
+
+
+    # ── Fit controls: redraw trend lines on the already-loaded data ──
+    @app.callback(
+        Output("explorer-scatter",     "figure",   allow_duplicate=True),
+        Output("explorer-fit-table",   "data",     allow_duplicate=True),
+        Output("explorer-fit-notes",   "children", allow_duplicate=True),
+        Output("explorer-axis-store",  "data",     allow_duplicate=True),
+        Input("explorer-fit-type",     "value"),
+        Input("explorer-fit-degree",   "value"),
+        Input("explorer-fit-extras",   "value"),
+        Input("explorer-ma-on",        "value"),
+        Input("explorer-ma-window",    "value"),
+        Input("explorer-ma-mode",      "value"),
+        Input("explorer-fit-scope",    "value"),
+        State("explorer-data-store",   "data"),
+        State("explorer-axis-store",   "data"),
+        prevent_initial_call=True,
+    )
+    def update_fits(fit_type, fit_degree, fit_extras, ma_on, ma_window,
+                    ma_mode, fit_scope, df_json, axis_data):
+        if not df_json or not axis_data:
+            return (dash.no_update, dash.no_update, dash.no_update,
+                    dash.no_update)
+        fit_cfg = _fit_cfg(fit_type, fit_degree, fit_extras, ma_on,
+                           ma_window, ma_mode, fit_scope)
+        df = _load_df(df_json)
+        fig, fit_rows, notes = build_figure(
+            df, axis_data["x"], axis_data["y"], axis_data["color"], fit_cfg)
+        return fig, fit_rows, " ".join(notes), {**axis_data,
+                                                "fit_cfg": fit_cfg}
+
+
+    # ── CSV exports: stats table, plotted data, fit results ──
+    @app.callback(
+        Output("explorer-csv-download",  "data"),
+        Input("explorer-stats-csv-btn",  "n_clicks"),
+        Input("explorer-data-csv-btn",   "n_clicks"),
+        Input("explorer-fits-csv-btn",   "n_clicks"),
+        State("explorer-stats-table",    "data"),
+        State("explorer-fit-table",      "data"),
+        State("explorer-data-store",     "data"),
+        State("explorer-scatter",        "selectedData"),
+        prevent_initial_call=True,
+    )
+    def export_csv(n_stats, n_data, n_fits, stats_rows, fit_rows, df_json,
+                   selected_data):
+        stamp   = dt.datetime.now().strftime("%Y%m%d_%H%M")
+        trigger = ctx.triggered_id
+
+        if trigger == "explorer-stats-csv-btn":
+            if not stats_rows:
+                return dash.no_update
+            return dcc.send_string(
+                pd.DataFrame(stats_rows).to_csv(index=False),
+                f"cycle_stats_{stamp}.csv")
+
+        if trigger == "explorer-fits-csv-btn":
+            if not fit_rows:
+                return dash.no_update
+            return dcc.send_string(
+                pd.DataFrame(fit_rows)[FIT_TABLE_COLUMNS].to_csv(index=False),
+                f"cycle_fit_results_{stamp}.csv")
+
+        if trigger == "explorer-data-csv-btn":
+            if not df_json:
+                return dash.no_update
+            df = _load_df(df_json)
+            if selected_data and selected_data.get("points"):
+                ids = {int(pt["customdata"][0])
+                       for pt in selected_data["points"]
+                       if pt.get("customdata") is not None}
+                df = df[df["cycle_id"].isin(ids)]
+            return dcc.send_string(
+                df.to_csv(index=False), f"cycle_data_{stamp}.csv")
+
+        return dash.no_update
 
 
     # ── Selection: update stats to reflect only selected points ──
@@ -711,7 +1073,7 @@ def register_callbacks(app):
             matplotlib.use("Agg")
             import matplotlib.pyplot as plt
 
-            df      = pd.read_json(io.StringIO(df_json), orient="split")
+            df      = _load_df(df_json)
             y_col   = axis_data.get("y", "cycle_time")
             x_col   = axis_data.get("x", "hour_of_day")
             color_col = axis_data.get("color", "none")
@@ -757,6 +1119,24 @@ def register_callbacks(app):
                                s=10, alpha=0.35, label=str(cat))
                 ax.legend(fontsize=8, ncol=2 if len(categories) > 12 else 1)
 
+            # Trend lines, computed on exactly the points in this report
+            fit_cfg  = axis_data.get("fit_cfg")
+            fit_note = ""
+            if fit_cfg:
+                fits, _, _ = ft.compute_fits(plot_df, x_col, y_col,
+                                             color_col, fit_cfg)
+                if fits:
+                    cmap = _color_map(plot_df, x_col, y_col, color_col)
+                    for fit in fits:
+                        color, dash_, width = _fit_style(fit, cmap)
+                        ax.plot(fit["x"], fit["y"], color=color,
+                                linestyle="-" if dash_ == "solid" else "--",
+                                linewidth=width * 0.7,
+                                label=_fit_legend_name(fit))
+                    ax.legend(fontsize=7)
+                    fit_note = (f"   |   Fits computed on the "
+                                f"{len(plot_df):,} points shown")
+
             ax.set_xlabel(x_label)
             ax.set_ylabel(y_label)
             ax.set_title(f"{y_label} vs {x_label}")
@@ -779,7 +1159,8 @@ def register_callbacks(app):
                      new_x=XPos.LMARGIN, new_y=YPos.NEXT)
             pdf.set_font("Helvetica", "", 10)
             pdf.set_text_color(100, 116, 139)
-            pdf.cell(0, 6, f"{y_label} vs {x_label}   |   {selection_note}",
+            pdf.cell(0, 6, f"{y_label} vs {x_label}   |   {selection_note}"
+                           f"{fit_note}",
                      new_x=XPos.LMARGIN, new_y=YPos.NEXT)
             pdf.cell(0, 6,
                      f"Generated: {dt.datetime.now().strftime('%Y-%m-%d %H:%M')}",
