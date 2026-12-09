@@ -54,7 +54,7 @@ def navbar(active_title: str, right=None):
         className="nav-menu",   # assets/nav_menu.js closes it on outside click
         style={"position": "relative"},
         children=[
-            html.Summary("Pages ▾", style={
+            html.Summary("Menu ▾", style={
                 "listStyle": "none", "cursor": "pointer",
                 "padding": "6px 14px", "fontFamily": _FONT,
                 "fontSize": "13px", "fontWeight": "500",
