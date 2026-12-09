@@ -270,6 +270,8 @@ MA_MODE_OPTIONS = [
 ]
 FIT_TABLE_COLUMNS = ["Group", "Fit", "N", "R²", "Adj R²", "Term",
                      "Coefficient", "Std Err", "p-value"]
+MA_TABLE_COLUMNS  = ["Group", "Window", "X", "Moving Avg", "N in window"]
+MA_TABLE_MAX_ROWS = 20000     # rows shown on screen; the CSV has all of them
 
 OVERALL_REG_COLOR = "#0f172a"
 OVERALL_MA_COLOR  = "#475569"
@@ -323,8 +325,8 @@ def _fit_style(fit, cmap):
     else:
         color = cmap.get(fit["group"], "#334155")
     if fit["kind"] == "reg":
-        return color, "solid", 3
-    return color, "dash", 2.5
+        return color, "solid", 3.5
+    return color, "solid", 2
 
 
 def _fit_legend_name(fit):
@@ -362,14 +364,27 @@ def _fit_table_rows(rows: list) -> list:
 
 
 def build_figure(df, x_col, y_col, color_col, cfg):
-    """Scatter plus any requested fits. Returns (fig, fit_rows, notes)."""
+    """
+    Scatter plus any requested fits.
+    Returns (fig, fit_rows, ma_rows, ma_note, notes). ma_rows is capped at
+    MA_TABLE_MAX_ROWS for display; ma_note says so when it was.
+    """
     fig = build_scatter(df, x_col, y_col, color_col)
     if df is None or df.empty:
-        return fig, [], []
-    fits, rows, notes = ft.compute_fits(df, x_col, y_col, color_col, cfg)
+        return fig, [], [], "", []
+    ma_all = []
+    fits, rows, notes = ft.compute_fits(df, x_col, y_col, color_col, cfg,
+                                        ma_rows=ma_all)
     if fits:
         add_fit_traces(fig, fits, _color_map(df, x_col, y_col, color_col))
-    return fig, _fit_table_rows(rows), notes
+    ma_note = ""
+    if ma_all:
+        ma_note = f"{len(ma_all):,} values."
+        if len(ma_all) > MA_TABLE_MAX_ROWS:
+            ma_note = (f"Showing the first {MA_TABLE_MAX_ROWS:,} of "
+                       f"{len(ma_all):,} values -- the CSV has all of them.")
+            ma_all = ma_all[:MA_TABLE_MAX_ROWS]
+    return fig, _fit_table_rows(rows), ma_all, ma_note, notes
 
 
 def _load_df(df_json: str) -> pd.DataFrame:
@@ -787,6 +802,54 @@ html.Div(style={"display": "flex", "gap": "8px"}, children=[
                                 page_size=20,
                             ),
                         ]),
+
+                        html.Div(className="panel", children=[
+                            html.Div(style={
+                                "display": "flex",
+                                "justifyContent": "space-between",
+                                "alignItems": "center",
+                                "marginBottom": "8px",
+                            }, children=[
+                                html.Label("Moving Average Values", style={
+                                    **LABEL, "marginBottom": "0"}),
+                                html.Button("Moving Average CSV",
+                                            id="explorer-ma-csv-btn",
+                                            style=_EXPORT_BTN),
+                            ]),
+                            html.Div(id="explorer-ma-note", style={
+                                "fontSize": "12px", "color": "#64748b",
+                                "marginBottom": "8px",
+                            }),
+                            dash_table.DataTable(
+                                id="explorer-ma-table",
+                                columns=[{"name": c, "id": c}
+                                         for c in MA_TABLE_COLUMNS],
+                                data=[],
+                                style_table={"overflowX": "auto"},
+                                style_header={
+                                    "backgroundColor": "#f1f5f9",
+                                    "color": "#475569", "fontWeight": "600",
+                                    "fontSize": "12px",
+                                    "border": "1px solid #e2e8f0",
+                                    "padding": "8px 10px",
+                                },
+                                style_cell={
+                                    "backgroundColor": "#ffffff",
+                                    "color": "#1e293b", "fontSize": "12px",
+                                    "border": "1px solid #e2e8f0",
+                                    "padding": "6px 10px",
+                                    "textAlign": "left",
+                                    "fontFamily": "Inter, sans-serif",
+                                },
+                                style_data_conditional=[{
+                                    "if": {"row_index": "odd"},
+                                    "backgroundColor": "#f8fafc",
+                                }],
+                                sort_action="native",
+                                filter_action="native",
+                                page_size=20,
+                            ),
+                        ]),
                     ]),
                 ]),
             ]),
@@ -883,6 +946,8 @@ def register_callbacks(app):
         Output("explorer-axis-store",  "data"),
         Output("explorer-fit-table",   "data"),
         Output("explorer-fit-notes",   "children"),
+        Output("explorer-ma-table",    "data"),
+        Output("explorer-ma-note",     "children"),
         Input("explorer-run-btn",      "n_clicks"),
         State("explorer-y",            "value"),
         State("explorer-x",            "value"),
@@ -923,15 +988,15 @@ def register_callbacks(app):
             conn.close()
         except Exception as e:
             return (build_scatter(None, x_col, y_col, color_col),
-                    [], f"Database error: {e}", None, None, [], "")
+                    [], f"Database error: {e}", None, None, [], "", [], "")
 
         if df.empty:
             return (build_scatter(None, x_col, y_col, color_col),
                     [], "No data found for the selected filters.",
-                    None, None, [], "")
+                    None, None, [], "", [], "")
 
-        fig, fit_rows, notes = build_figure(df, x_col, y_col, color_col,
-                                            fit_cfg)
+        fig, fit_rows, ma_rows, ma_note, notes = build_figure(
+            df, x_col, y_col, color_col, fit_cfg)
         stats_rows = _build_stats_table(df, y_col, color_col)
         status     = f"{len(df):,} cycles loaded."
 
@@ -940,7 +1005,7 @@ def register_callbacks(app):
                      "fit_cfg": fit_cfg}
 
         return (fig, stats_rows, status, df_json, axis_data,
-                fit_rows, " ".join(notes))
+                fit_rows, " ".join(notes), ma_rows, ma_note)
 
 
     # ── Fit controls: redraw trend lines on the already-loaded data ──
@@ -949,6 +1014,8 @@ def register_callbacks(app):
         Output("explorer-fit-table",   "data",     allow_duplicate=True),
         Output("explorer-fit-notes",   "children", allow_duplicate=True),
         Output("explorer-axis-store",  "data",     allow_duplicate=True),
+        Output("explorer-ma-table",    "data",     allow_duplicate=True),
+        Output("explorer-ma-note",     "children", allow_duplicate=True),
         Input("explorer-fit-type",     "value"),
         Input("explorer-fit-degree",   "value"),
         Input("explorer-fit-extras",   "value"),
@@ -964,14 +1031,14 @@ def register_callbacks(app):
                     ma_mode, fit_scope, df_json, axis_data):
         if not df_json or not axis_data:
             return (dash.no_update, dash.no_update, dash.no_update,
-                    dash.no_update)
+                    dash.no_update, dash.no_update, dash.no_update)
         fit_cfg = _fit_cfg(fit_type, fit_degree, fit_extras, ma_on,
                            ma_window, ma_mode, fit_scope)
         df = _load_df(df_json)
-        fig, fit_rows, notes = build_figure(
+        fig, fit_rows, ma_rows, ma_note, notes = build_figure(
             df, axis_data["x"], axis_data["y"], axis_data["color"], fit_cfg)
-        return fig, fit_rows, " ".join(notes), {**axis_data,
-                                                "fit_cfg": fit_cfg}
+        return (fig, fit_rows, " ".join(notes),
+                {**axis_data, "fit_cfg": fit_cfg}, ma_rows, ma_note)
 
 
     # ── CSV exports: stats table, plotted data, fit results ──
@@ -980,14 +1047,16 @@ def register_callbacks(app):
         Input("explorer-stats-csv-btn",  "n_clicks"),
         Input("explorer-data-csv-btn",   "n_clicks"),
         Input("explorer-fits-csv-btn",   "n_clicks"),
+        Input("explorer-ma-csv-btn",     "n_clicks"),
         State("explorer-stats-table",    "data"),
         State("explorer-fit-table",      "data"),
         State("explorer-data-store",     "data"),
+        State("explorer-axis-store",     "data"),
         State("explorer-scatter",        "selectedData"),
         prevent_initial_call=True,
     )
-    def export_csv(n_stats, n_data, n_fits, stats_rows, fit_rows, df_json,
-                   selected_data):
+    def export_csv(n_stats, n_data, n_fits, n_ma, stats_rows, fit_rows,
+                   df_json, axis_data, selected_data):
         stamp   = dt.datetime.now().strftime("%Y%m%d_%H%M")
         trigger = ctx.triggered_id
 
@@ -1004,6 +1073,20 @@ def register_callbacks(app):
             return dcc.send_string(
                 pd.DataFrame(fit_rows)[FIT_TABLE_COLUMNS].to_csv(index=False),
                 f"cycle_fit_results_{stamp}.csv")
+
+        if trigger == "explorer-ma-csv-btn":
+            if not df_json or not axis_data or not axis_data.get("fit_cfg"):
+                return dash.no_update
+            df = _load_df(df_json)
+            ma_all = []
+            ft.compute_fits(df, axis_data["x"], axis_data["y"],
+                            axis_data["color"], axis_data["fit_cfg"],
+                            ma_rows=ma_all)
+            if not ma_all:
+                return dash.no_update
+            return dcc.send_string(
+                pd.DataFrame(ma_all)[MA_TABLE_COLUMNS].to_csv(index=False),
+                f"cycle_moving_average_{stamp}.csv")
 
         if trigger == "explorer-data-csv-btn":
             if not df_json:

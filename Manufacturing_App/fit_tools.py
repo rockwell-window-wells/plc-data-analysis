@@ -246,12 +246,14 @@ def fit_regression(d, x_col, y_col, kind, origin, degree, extras):
 # Moving average
 # ---------------------------------------------------------------------------
 
-def moving_average(x: np.ndarray, y: np.ndarray, window: float, mode: str):
+def moving_average_full(x: np.ndarray, y: np.ndarray, window: float,
+                        mode: str):
     """
-    Centered moving average of y ordered by x.
+    Centered moving average of y ordered by x, every value (no thinning).
     mode "points": window = number of points.
-    mode "x":      window = width in X units (days on a date axis).
-    Returns (x_sorted, ma) thinned to at most MAX_LINE_POINTS.
+    mode "x":      window = width in X units (days on a date axis);
+                   one value per distinct X.
+    Returns (x_sorted, ma, n_in_window), finite values only.
     """
     order = np.argsort(x, kind="stable")
     xs, ys = x[order], y[order]
@@ -259,20 +261,28 @@ def moving_average(x: np.ndarray, y: np.ndarray, window: float, mode: str):
         cs = np.concatenate([[0.0], np.cumsum(ys)])
         lo = np.searchsorted(xs, xs - window / 2, side="left")
         hi = np.searchsorted(xs, xs + window / 2, side="right")
-        ma = (cs[hi] - cs[lo]) / (hi - lo)
+        cnt = hi - lo
+        ma = (cs[hi] - cs[lo]) / cnt
         # identical X -> identical value; keep one per X
         _, first = np.unique(xs, return_index=True)
-        xs, ma = xs[first], ma[first]
+        xs, ma, cnt = xs[first], ma[first], cnt[first]
     else:
         w = max(int(round(window)), 1)
-        ma = (pd.Series(ys).rolling(w, center=True,
-                                    min_periods=max(2, w // 2)).mean()
-              .to_numpy())
+        roll = pd.Series(ys).rolling(w, center=True,
+                                     min_periods=max(2, w // 2))
+        ma = roll.mean().to_numpy()
+        cnt = roll.count().to_numpy()
+    ok = np.isfinite(ma)
+    return xs[ok], ma[ok], cnt[ok].astype(int)
+
+
+def moving_average(x: np.ndarray, y: np.ndarray, window: float, mode: str):
+    """Same as moving_average_full, thinned to MAX_LINE_POINTS for drawing."""
+    xs, ma, _ = moving_average_full(x, y, window, mode)
     if len(xs) > MAX_LINE_POINTS:
         idx = np.linspace(0, len(xs) - 1, MAX_LINE_POINTS).astype(int)
         xs, ma = xs[idx], ma[idx]
-    ok = np.isfinite(ma)
-    return xs[ok], ma[ok]
+    return xs, ma
 
 
 # ---------------------------------------------------------------------------
@@ -305,7 +315,17 @@ def ma_label(cfg):
     return f"Moving avg ({w} {unit})"
 
 
-def compute_fits(df, x_col, y_col, color_col, cfg):
+def _fmt_x(v, kind):
+    if kind == "date":
+        return pd.Timestamp(v).strftime("%Y-%m-%d %H:%M:%S")
+    return float(f"{float(v):.6g}")
+
+
+def compute_fits(df, x_col, y_col, color_col, cfg, ma_rows=None):
+    """
+    ma_rows: optional list; if given, every moving-average value is appended
+    to it as {Group, Window, X, Moving Avg, N in window} (unthinned).
+    """
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     want_reg = cfg["regression"] in ("linear", "poly")
     want_ma  = bool(cfg["ma"])
@@ -362,8 +382,24 @@ def compute_fits(df, x_col, y_col, color_col, cfg):
                 notes.append(f"{gname}: no moving average "
                              f"(only {len(xs_all)} point(s)).")
             else:
-                mx, my = moving_average(xs_all, ys_all, cfg["ma_window"],
-                                        cfg["ma_mode"])
+                fx, fy, fn = moving_average_full(xs_all, ys_all,
+                                                 cfg["ma_window"],
+                                                 cfg["ma_mode"])
+                if ma_rows is not None:
+                    xdisp = _from_numeric_x(fx, kind, origin)
+                    for xv, mv, nv in zip(xdisp, fy, fn):
+                        ma_rows.append({
+                            "Group": gname, "Window": ma_label(cfg),
+                            "X": _fmt_x(xv, kind),
+                            "Moving Avg": float(f"{mv:.6g}"),
+                            "N in window": int(nv),
+                        })
+                if len(fx) > MAX_LINE_POINTS:
+                    idx = np.linspace(0, len(fx) - 1,
+                                      MAX_LINE_POINTS).astype(int)
+                    mx, my = fx[idx], fy[idx]
+                else:
+                    mx, my = fx, fy
                 if len(mx) == 0:
                     notes.append(f"{gname}: window too small for a "
                                  f"moving average.")
