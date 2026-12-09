@@ -13,14 +13,16 @@ The argument (active_title) is the page's own label from PAGES, matching
 exactly; it is used as the page heading and highlighted in the menu. Optional `right` places extra content (e.g. a
 "last updated" stamp) to the left of the menu button.
 
-The dropdown closes on an outside click or Escape via assets/nav_menu.js
-(Dash loads files in assets/ automatically).
+The dropdown closes on an outside click, Escape, or when you pick a page.
+That is browser-side behavior, so it is done by a small clientside callback
+at the bottom of this file (JavaScript run by Dash itself) -- no files in
+assets/ are needed. It relies on app.py's dcc.Location(id="url").
 
 To add a page, add one (label, href) entry to PAGES -- every page's menu
 updates automatically.
 """
 
-from dash import dcc, html
+from dash import Input, Output, clientside_callback, dcc, html
 
 PAGES = [
     ("Operator Performance", "/"),
@@ -93,7 +95,44 @@ def navbar(active_title: str, right=None):
             html.Div(
                 style={"display": "flex", "alignItems": "center",
                        "gap": "20px"},
-                children=[right, menu] if right is not None else [menu],
+                children=([right, menu] if right is not None else [menu])
+                         + [html.Div(id="nav-menu-sink",
+                                     style={"display": "none"})],
             ),
         ],
     )
+
+
+# ---------------------------------------------------------------------------
+# Close-the-menu behavior (runs in the browser)
+#
+# Fires on every page change (dcc.Location pathname) and, the first time,
+# installs document-level listeners: click outside the menu, click a page
+# link inside it, or press Escape -> close it.
+# ---------------------------------------------------------------------------
+
+clientside_callback(
+    """
+    function (pathname) {
+        function closeMenus() {
+            document.querySelectorAll("details.nav-menu[open]")
+                .forEach(function (d) { d.removeAttribute("open"); });
+        }
+        closeMenus();                                  // page just changed
+        if (!window._navMenuBound) {
+            window._navMenuBound = true;
+            document.addEventListener("click", function (e) {
+                var menu = e.target.closest
+                    ? e.target.closest("details.nav-menu") : null;
+                if (!menu || e.target.closest("a")) closeMenus();
+            });
+            document.addEventListener("keydown", function (e) {
+                if (e.key === "Escape") closeMenus();
+            });
+        }
+        return window.dash_clientside.no_update;
+    }
+    """,
+    Output("nav-menu-sink", "children"),
+    Input("url", "pathname"),
+)
