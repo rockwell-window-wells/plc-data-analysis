@@ -482,7 +482,13 @@ def reports_layout():
     style={"backgroundColor": "#f1f5f9", "minHeight": "100vh"},
     children=[
 
-        navbar("Operator Performance"),
+        navbar(
+            "Operator Performance",
+            right=html.Div(id="last-updated", style={
+                "fontSize": "12px", "color": "#94a3b8",
+                "fontFamily": "Inter, sans-serif",
+            }),
+        ),
 
         # Body
         html.Div(style={"padding": "20px 28px"}, children=[

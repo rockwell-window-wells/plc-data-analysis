@@ -1,28 +1,26 @@
 """
 nav.py
 
-Shared navigation header for all pages in the Rockwell Manufacturing dashboard.
+Shared page header with a dropdown menu listing every page.
 
-Usage:
+Usage in a page layout:
+
     from nav import navbar
     ...
-    html.Div([
-        navbar("Operator Performance"),
-        # page body
-    ])
+    navbar("Cycle Analysis")
 
-The active page title is highlighted in white; all other nav links are shown
-in a muted grey and highlight on hover. The "ROCKWELL MANUFACTURING" wordmark
-is always shown on the left.
+The argument (active_title) is the page's own label from PAGES, matching
+exactly; it is used as the page heading and highlighted in the menu. Optional `right` places extra content (e.g. a
+"last updated" stamp) to the left of the menu button.
+
+The dropdown closes on an outside click or Escape via assets/nav_menu.js
+(Dash loads files in assets/ automatically).
+
+To add a page, add one (label, href) entry to PAGES -- every page's menu
+updates automatically.
 """
 
 from dash import dcc, html
-
-
-# ---------------------------------------------------------------------------
-# Nav pages registry
-# Each entry: (label, href)
-# ---------------------------------------------------------------------------
 
 PAGES = [
     ("Operator Performance", "/"),
@@ -32,92 +30,70 @@ PAGES = [
     ("Equipment",            "/equipment"),
 ]
 
+_FONT = "Inter, sans-serif"
 
-def navbar(active_title: str) -> html.Div:
-    """
-    Return the shared top navigation bar.
 
-    Parameters
-    ----------
-    active_title : str
-        The title of the current page, used to highlight the active nav link
-        and display it as the page heading. Must match one of the labels in
-        PAGES exactly.
-    """
-    nav_links = []
+def navbar(active_title: str, right=None):
+    current = active_title
+    items = []
     for label, href in PAGES:
-        is_active = label == active_title
-        if is_active:
-            # Active page: shown as the page title, not a clickable link
-            nav_links.append(
-                html.Span(label, style={
-                    "fontSize": "13px",
-                    "fontWeight": "600",
-                    "color": "#f8fafc",
-                    "fontFamily": "Inter, sans-serif",
-                    "cursor": "default",
-                })
-            )
-        else:
-            nav_links.append(
-                dcc.Link(label, href=href, style={
-                    "fontSize": "13px",
-                    "fontWeight": "400",
-                    "color": "#94a3b8",
-                    "fontFamily": "Inter, sans-serif",
-                    "textDecoration": "none",
-                    "transition": "color 0.15s",
-                })
-            )
+        active = (label == current)
+        items.append(dcc.Link(
+            label, href=href,
+            style={
+                "display": "block", "padding": "9px 18px",
+                "fontFamily": _FONT, "fontSize": "13px",
+                "textDecoration": "none", "whiteSpace": "nowrap",
+                "color": "#1d4ed8" if active else "#334155",
+                "fontWeight": "600" if active else "400",
+                "backgroundColor": "#eff6ff" if active else "#ffffff",
+            },
+        ))
 
-    # Separator dots between links
-    separated = []
-    for i, link in enumerate(nav_links):
-        separated.append(link)
-        if i < len(nav_links) - 1:
-            separated.append(
-                html.Span("·", style={
-                    "color": "#475569",
-                    "fontSize": "13px",
-                    "fontFamily": "Inter, sans-serif",
-                })
-            )
+    menu = html.Details(
+        className="nav-menu",   # assets/nav_menu.js closes it on outside click
+        style={"position": "relative"},
+        children=[
+            html.Summary("Pages ▾", style={
+                "listStyle": "none", "cursor": "pointer",
+                "padding": "6px 14px", "fontFamily": _FONT,
+                "fontSize": "13px", "fontWeight": "500",
+                "color": "#e2e8f0", "border": "1px solid #475569",
+                "borderRadius": "6px", "userSelect": "none",
+            }),
+            html.Div(items, style={
+                "position": "absolute", "right": "0", "top": "38px",
+                "minWidth": "200px", "backgroundColor": "#ffffff",
+                "border": "1px solid #e2e8f0", "borderRadius": "8px",
+                "boxShadow": "0 8px 24px rgba(15, 23, 42, 0.18)",
+                "overflow": "hidden", "zIndex": "1000",
+            }),
+        ],
+    )
 
     return html.Div(
         style={
-            "backgroundColor": "#1e293b",
-            "padding": "14px 28px",
-            "display": "flex",
-            "alignItems": "center",
+            "backgroundColor": "#1e293b", "padding": "14px 28px",
+            "display": "flex", "alignItems": "center",
             "justifyContent": "space-between",
         },
         children=[
-            # Left: wordmark + page title
             html.Div([
                 html.Span("ROCKWELL MANUFACTURING", style={
-                    "fontSize": "11px",
-                    "fontWeight": "600",
-                    "color": "#94a3b8",
-                    "letterSpacing": "0.15em",
-                    "fontFamily": "Inter, sans-serif",
+                    "fontSize": "11px", "fontWeight": "600",
+                    "color": "#94a3b8", "letterSpacing": "0.15em",
+                    "fontFamily": _FONT,
                 }),
-                html.H1(active_title, style={
-                    "margin": "2px 0 0 0",
-                    "fontSize": "20px",
-                    "fontWeight": "500",
-                    "color": "#f8fafc",
-                    "fontFamily": "Inter, sans-serif",
+                html.H1(current, style={
+                    "margin": "2px 0 0 0", "fontSize": "20px",
+                    "fontWeight": "500", "color": "#f8fafc",
+                    "fontFamily": _FONT,
                 }),
             ]),
-
-            # Right: nav links
             html.Div(
-                style={
-                    "display": "flex",
-                    "alignItems": "center",
-                    "gap": "12px",
-                },
-                children=separated,
+                style={"display": "flex", "alignItems": "center",
+                       "gap": "20px"},
+                children=[right, menu] if right is not None else [menu],
             ),
         ],
     )

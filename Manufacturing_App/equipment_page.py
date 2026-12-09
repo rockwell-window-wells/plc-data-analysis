@@ -12,35 +12,14 @@ app.py needs:
     ...
     equipment_page.register_callbacks(app)
 
-nav.py needs an "Equipment" / "/equipment" entry in PAGES (same as the
-other pages).
+The page menu lives in nav.py (PAGES already includes Equipment).
 """
 
-from dash import dcc, html
+from dash import html
 
 import equipment_section
 
-try:
-    from nav import navbar
-except ImportError:          # fallback if nav.py isn't present
-    navbar = None
-
-
-def _header():
-    if navbar is not None:
-        return navbar("Equipment")
-    return html.Div(style={
-        "backgroundColor": "#1e293b", "padding": "14px 28px",
-        "display": "flex", "alignItems": "center",
-        "justifyContent": "space-between",
-    }, children=[
-        html.H1("Equipment Management", style={
-            "margin": 0, "fontSize": "20px", "fontWeight": "500",
-            "color": "#f8fafc", "fontFamily": "Inter, sans-serif"}),
-        dcc.Link("← Cycle Time Reports", href="/", style={
-            "color": "#94a3b8", "fontSize": "13px",
-            "textDecoration": "none"}),
-    ])
+from nav import navbar
 
 
 def layout():
@@ -48,7 +27,7 @@ def layout():
         style={"backgroundColor": "#f1f5f9", "minHeight": "100vh",
                "fontFamily": "Inter, sans-serif"},
         children=[
-            _header(),
+            navbar("Equipment"),
             html.Div(style={"padding": "20px 28px"},
                      children=[equipment_section.layout()]),
         ],
