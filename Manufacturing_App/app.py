@@ -38,6 +38,7 @@ from analytics import (
 import operators_page
 import cycle_analysis_page
 import resin_page
+import equipment_page
 from nav import navbar
 
 # ---------------------------------------------------------------------------
@@ -704,6 +705,8 @@ def display_page(pathname):
         return cycle_analysis_page.layout()
     if pathname == "/resin-analysis":
         return resin_page.layout()
+    if pathname == "/equipment":
+        return equipment_page.layout()
     return reports_layout()
 
 
@@ -711,6 +714,7 @@ def display_page(pathname):
 operators_page.register_callbacks(app)
 cycle_analysis_page.register_callbacks(app)
 resin_page.register_callbacks(app)
+equipment_page.register_callbacks(app)
 
 
 # ---------------------------------------------------------------------------

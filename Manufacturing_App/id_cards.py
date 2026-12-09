@@ -408,3 +408,41 @@ def retire_operator(conn, operator_id: int, active_to: str):
         UPDATE operators SET active_to = ? WHERE id = ?
     """, (active_to, operator_id))
     conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Equipment cards (bags, purples) -- single-sided, 4 per page
+# Ported from generate_EQPDF / gather_EQcard_lists in id_methods.py.
+# No front/back reordering: every page is just TL, TR, BL, BR in list order.
+# ---------------------------------------------------------------------------
+
+def generate_equipment_pdf(
+    items: list[tuple[int, int]],
+    template: Image.Image,
+    font_path: str,
+) -> bytes:
+    """
+    Generate a single-sided equipment card PDF as bytes.
+
+    items : list of (prefix, number), e.g. [(31, 5), (31, 6)] for bags 5, 6.
+            Prefix must be in PREFIX_LABELS (31 = Bag, 30 = Purple).
+    """
+    cards = [
+        generate_card_image(
+            template,
+            format_id_string(prefix, number),
+            PREFIX_LABELS[str(prefix)],
+            None,
+            font_path,
+        )
+        for prefix, number in items
+    ]
+
+    pdf = _IDPDF()
+    pdf.set_margins(0, 0, 0)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        for page_idx, group in enumerate(_chunker(cards, 4)):
+            _write_page(pdf, (group + [None] * 4)[:4], tmp_dir, page_idx)
+
+    return bytes(pdf.output())

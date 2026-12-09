@@ -29,6 +29,7 @@ PAGES = [
     ("Cycle Analysis",       "/cycle-analysis"),
     ("Resin Analysis",       "/resin-analysis"),
     ("Operator Management",  "/operators"),
+    ("Equipment",            "/equipment"),
 ]
 
 

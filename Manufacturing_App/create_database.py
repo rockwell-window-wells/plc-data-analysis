@@ -9,7 +9,7 @@ IF NOT EXISTS so it is safe to re-run -- existing data is never touched.
 Table creation order (foreign key dependency):
     raw_mold_data
     raw_resin_data
-    raw_temperature_data        (NE/NW/SE/SW corner sensors, one row per timestamp)
+    raw_temperature_data
     sync_log
     operators
     cycles                  (references raw_mold_data)
@@ -25,15 +25,9 @@ Download free at: https://sqlitebrowser.org/
 
 import sqlite3
 import os
-import yaml
 
-# DB_PATH = "C:/Users/Ryan.Larson/Documents/Rockwell Manufacturing Database/manufacturing.db"
+DB_PATH = "C:/Users/Ryan.Larson/Documents/Rockwell Manufacturing Database/manufacturing.db"
 
-CONFIG_FILE = 'config_vars.yaml'
-
-with open(CONFIG_FILE, 'r') as file:
-    config_data = yaml.safe_load(file)
-    DB_PATH = config_data['db_path']
 
 def create_database(db_path: str = DB_PATH):
     print(f"Creating database at: {os.path.abspath(db_path)}")
@@ -125,81 +119,52 @@ def create_database(db_path: str = DB_PATH):
     # -------------------------------------------------------------------------
     # raw_resin_data
     #
-    # Two resin dispensing stations: "Gray Resin" and "Tan Resin".
-    # resin_name identifies which station a row is from.
-    #
-    # Columns match the tags defined in api_config_vars.all_resin_tags.
-    # processed_at is NULL until a downstream cleaning script consumes this row.
+    # Two resin dispensing stations, identified by station_number (1 or 2).
+    # Columns are placeholders -- adjust once you set up that data retrieval.
     # -------------------------------------------------------------------------
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS raw_resin_data (
-            id                              INTEGER PRIMARY KEY AUTOINCREMENT,
-            resin_name                      TEXT    NOT NULL,
-            fetched_at                      TEXT    NOT NULL,
-            record_timestamp                TEXT    NOT NULL,
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            station_number      INTEGER NOT NULL,
+            fetched_at          TEXT    NOT NULL,
+            record_timestamp    TEXT    NOT NULL,
 
-            first_part_number               REAL,
-            second_part_number              REAL,
-            nominal_resin_weight_lbs        REAL,
-            total_weight_lbs                REAL,
-            resin_weight_lbs                REAL,
-            pigment_weight_lbs              REAL,
-            catalyst_weight_lbs             REAL,
-            resin_overshoot_lbs             REAL,
-            extra_resin_weight_lbs          REAL,
-            extra_resin_start_weight_lbs    REAL,
-            short_flag                      REAL,
+            amount_kg           REAL,
 
-            processed_at                    TEXT    DEFAULT NULL,
+            processed_at        TEXT    DEFAULT NULL,
 
-            UNIQUE(resin_name, record_timestamp)
+            UNIQUE(station_number, record_timestamp)
         )
     """)
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_raw_resin_timestamp
-        ON raw_resin_data (resin_name, record_timestamp)
-    """)
-    cursor.execute("""
-        CREATE INDEX IF NOT EXISTS idx_raw_resin_processed
-        ON raw_resin_data (processed_at)
+        ON raw_resin_data (station_number, record_timestamp)
     """)
     print("  Created table: raw_resin_data")
 
     # -------------------------------------------------------------------------
     # raw_temperature_data
     #
-    # Four corner sensors (NE, NW, SE, SW) logged from the Red mold PLC
-    # every ~3 minutes. All four readings share a single timestamp, so one
-    # row holds a complete snapshot of the molding area temperature.
-    #
-    # No source_name column is needed -- there is only one temperature source.
-    #
-    # These four corner readings are the raw input for spatial interpolation
-    # to estimate ambient temperature at each mold's position.
+    # Stubbed out. source_tag identifies the sensor or channel.
+    # Add columns once you know what the StrideLinx temperature page returns.
     # -------------------------------------------------------------------------
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS raw_temperature_data (
             id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_tag          TEXT    NOT NULL,
             fetched_at          TEXT    NOT NULL,
             record_timestamp    TEXT    NOT NULL,
 
-            ne_temp_f           REAL,
-            nw_temp_f           REAL,
-            se_temp_f           REAL,
-            sw_temp_f           REAL,
+            temperature_value   REAL,
 
             processed_at        TEXT    DEFAULT NULL,
 
-            UNIQUE(record_timestamp)
+            UNIQUE(source_tag, record_timestamp)
         )
     """)
     cursor.execute("""
         CREATE INDEX IF NOT EXISTS idx_raw_temp_timestamp
-        ON raw_temperature_data (record_timestamp)
-    """)
-    cursor.execute("""
-        CREATE INDEX IF NOT EXISTS idx_raw_temp_processed
-        ON raw_temperature_data (processed_at)
+        ON raw_temperature_data (source_tag, record_timestamp)
     """)
     print("  Created table: raw_temperature_data")
 
@@ -367,6 +332,28 @@ def create_database(db_path: str = DB_PATH):
         ON bag_usage (mold_name, bag_number)
     """)
     print("  Created table: bag_usage")
+
+    # -------------------------------------------------------------------------
+    # equipment_issued
+    #
+    # Log of equipment ID cards printed from the dashboard (bags: prefix 31).
+    # Used with cycles.bag_number to decide when a bag number is free to
+    # reuse -- see equipment_cards.py. No explicit "retire" step is needed.
+    # -------------------------------------------------------------------------
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS equipment_issued (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            equipment_prefix INTEGER NOT NULL,
+            equipment_number INTEGER NOT NULL,
+            issued_at        TEXT    NOT NULL,
+            note             TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_equipment_issued
+        ON equipment_issued (equipment_prefix, equipment_number, issued_at)
+    """)
+    print("  Created table: equipment_issued")
 
     # -------------------------------------------------------------------------
     # cycle_stage_operators
