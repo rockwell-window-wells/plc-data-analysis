@@ -58,6 +58,8 @@ X_AXIS_OPTIONS = [
     {"label": "Resin Time (min)",     "value": "resin_time"},
     {"label": "Bag Lifetime Cycles",  "value": "bag_cycles"},
     {"label": "Bag Days in Service",  "value": "bag_days"},
+    {"label": "Operator Experience (years)",
+                                       "value": "operator_experience_years"},
 ]
 
 COLOR_OPTIONS = [
@@ -268,16 +270,36 @@ MA_MODE_OPTIONS = [
     {"label": "points",                          "value": "points"},
     {"label": "X units (days on a date axis)",   "value": "x"},
 ]
-FIT_TABLE_COLUMNS = ["Group", "Fit", "N", "R²", "Adj R²", "Term",
-                     "Coefficient", "Std Err", "p-value"]
+FIT_METHOD_OPTIONS = [
+    {"label": "Least squares (standard)",              "value": "ols"},
+    {"label": "Robust (down-weights extreme points)",  "value": "huber"},
+]
+FIT_SE_OPTIONS = [
+    {"label": "Classic (treats every cycle as independent)",
+     "value": "classic"},
+    {"label": "Grouped by bag (recommended with Bag/lifetime X)",
+     "value": "bag"},
+]
+FIT_TABLE_COLUMNS = ["Group", "Fit", "SE", "N", "Bags", "R²", "Adj R²",
+                     "Term", "Coefficient", "CI low", "CI high",
+                     "Std Err", "p-value"]
+BIN_TABLE_COLUMNS = ["Group", "Bin start", "Bin end", "N", "Median",
+                     "Q1 (25%)", "Q3 (75%)"]
 MA_TABLE_COLUMNS  = ["Group", "Window", "X", "Moving Avg", "N in window"]
 MA_TABLE_MAX_ROWS = 20000     # rows shown on screen; the CSV has all of them
 
 OVERALL_REG_COLOR = "#0f172a"
 OVERALL_MA_COLOR  = "#475569"
+OVERALL_BIN_COLOR = "#b45309"
 
 
-def _fit_cfg(fit_type, degree, extras, ma_on, ma_window, ma_mode, scopes):
+def _label_of(options, value):
+    return next((o["label"] for o in options if o["value"] == value), value)
+
+
+def _fit_cfg(fit_type, degree, extras, ma_on, ma_window, ma_mode, scopes,
+             method="ols", se="classic", bins_on=None, bin_width=None,
+             x_col=None, y_col=None):
     """Collect the fit controls into the dict fit_tools expects."""
     try:
         degree = max(2, min(int(degree or 2), 6))
@@ -289,6 +311,12 @@ def _fit_cfg(fit_type, degree, extras, ma_on, ma_window, ma_mode, scopes):
             window = 50.0
     except (TypeError, ValueError):
         window = 50.0
+    try:
+        bw = float(bin_width) if bin_width else None
+        if bw is not None and bw <= 0:
+            bw = None
+    except (TypeError, ValueError):
+        bw = None
     return {
         "regression": fit_type or "none",
         "degree":     degree,
@@ -297,6 +325,12 @@ def _fit_cfg(fit_type, degree, extras, ma_on, ma_window, ma_mode, scopes):
         "ma_window":  window,
         "ma_mode":    ma_mode or "points",
         "scopes":     list(scopes or ["overall"]) or ["overall"],
+        "method":     method or "ols",
+        "se":         se or "classic",
+        "bins":       "bins" in (bins_on or []),
+        "bin_width":  bw,
+        "x_label":    _label_of(X_AXIS_OPTIONS, x_col) if x_col else None,
+        "y_label":    _label_of(Y_AXIS_OPTIONS, y_col) if y_col else None,
     }
 
 
@@ -321,7 +355,8 @@ def _color_map(df: pd.DataFrame, x_col: str, y_col: str,
 def _fit_style(fit, cmap):
     """(color, dash, width) for one fit line."""
     if fit["group"] is None:
-        color = OVERALL_REG_COLOR if fit["kind"] == "reg" else OVERALL_MA_COLOR
+        color = {"reg": OVERALL_REG_COLOR,
+                 "bin": OVERALL_BIN_COLOR}.get(fit["kind"], OVERALL_MA_COLOR)
     else:
         color = cmap.get(fit["group"], "#334155")
     if fit["kind"] == "reg":
@@ -340,6 +375,23 @@ def add_fit_traces(fig: go.Figure, fits: list, cmap: dict) -> None:
     for fit in fits:
         color, dash_, width = _fit_style(fit, cmap)
         name = _fit_legend_name(fit)
+        if fit["kind"] == "bin":
+            err = None
+            if fit["group"] is None:     # quartile bars on the overall one
+                err = dict(type="data", symmetric=False, color=color,
+                           thickness=1.2, width=3,
+                           array=fit["q3"] - fit["y"],
+                           arrayminus=fit["y"] - fit["q1"])
+            fig.add_trace(go.Scatter(
+                x=fit["x"], y=fit["y"], mode="lines+markers", name=name,
+                line=dict(color=color, width=1.5),
+                marker=dict(color=color, size=9, symbol="diamond",
+                            line=dict(color="#ffffff", width=1)),
+                error_y=err, customdata=fit["n"],
+                hovertemplate=(f"{name}<br>%{{x}}<br>median %{{y:.2f}}"
+                               "<br>n=%{customdata}<extra></extra>"),
+            ))
+            continue
         fig.add_trace(go.Scatter(
             x=fit["x"], y=fit["y"], mode="lines", name=name,
             line=dict(color=color, width=width, dash=dash_),
@@ -366,15 +418,17 @@ def _fit_table_rows(rows: list) -> list:
 def build_figure(df, x_col, y_col, color_col, cfg):
     """
     Scatter plus any requested fits.
-    Returns (fig, fit_rows, ma_rows, ma_note, notes). ma_rows is capped at
-    MA_TABLE_MAX_ROWS for display; ma_note says so when it was.
+    Returns (fig, fit_rows, ma_rows, ma_note, notes, bin_rows, summaries).
+    ma_rows is capped at MA_TABLE_MAX_ROWS for display; ma_note says so
+    when it was.
     """
     fig = build_scatter(df, x_col, y_col, color_col)
     if df is None or df.empty:
-        return fig, [], [], "", []
-    ma_all = []
+        return fig, [], [], "", [], [], []
+    extras = {}
     fits, rows, notes = ft.compute_fits(df, x_col, y_col, color_col, cfg,
-                                        ma_rows=ma_all)
+                                        extras=extras)
+    ma_all = extras.get("ma_rows", [])
     if fits:
         add_fit_traces(fig, fits, _color_map(df, x_col, y_col, color_col))
     ma_note = ""
@@ -384,7 +438,17 @@ def build_figure(df, x_col, y_col, color_col, cfg):
             ma_note = (f"Showing the first {MA_TABLE_MAX_ROWS:,} of "
                        f"{len(ma_all):,} values -- the CSV has all of them.")
             ma_all = ma_all[:MA_TABLE_MAX_ROWS]
-    return fig, _fit_table_rows(rows), ma_all, ma_note, notes
+    return (fig, _fit_table_rows(rows), ma_all, ma_note, notes,
+            extras.get("bin_rows", []), extras.get("summaries", []))
+
+
+def _summary_children(summaries, notes):
+    """Effect-size box contents."""
+    kids = [html.Div(sm, style={"marginBottom": "4px"}) for sm in summaries]
+    if notes:
+        kids.append(html.Div(" ".join(notes), style={
+            "color": "#64748b", "marginTop": "6px"}))
+    return kids
 
 
 def _load_df(df_json: str) -> pd.DataFrame:
@@ -395,6 +459,68 @@ def _load_df(df_json: str) -> pd.DataFrame:
         df["cycle_timestamp"] = pd.to_datetime(df["cycle_timestamp"],
                                                format="ISO8601")
     return df
+
+
+_HELP_STYLE = {"fontSize": "12px", "color": "#475569", "lineHeight": "1.55",
+               "margin": "6px 0"}
+
+HELP_DETAILS = html.Details(
+    style={"marginBottom": "10px", "border": "1px solid #e2e8f0",
+           "borderRadius": "6px", "padding": "6px 10px",
+           "backgroundColor": "#f8fafc"},
+    children=[
+        html.Summary("How to read these results", style={
+            "cursor": "pointer", "fontSize": "12px", "fontWeight": "600",
+            "color": "#2563eb"}),
+        html.P([html.B("Slope and its 95% interval. "),
+                "The slope is how much Y changes per unit of X. The interval "
+                "is the range of slopes the data can't rule out. If it "
+                "includes zero, the data don't establish that there is any "
+                "relationship; if it is narrow and away from zero, the "
+                "effect is real and well measured, even when R² is tiny. "
+                "Judge size by the interval, not by R²."],
+               style=_HELP_STYLE),
+        html.P([html.B("Why R² is low. "),
+                "R² is the share of all the scatter in Y that X explains. "
+                "Cycle times vary for many reasons, so a real but small "
+                "effect, such as a few minutes over a bag's life, can "
+                "still give R² near zero. Low R² does not mean the "
+                "effect is unimportant."], style=_HELP_STYLE),
+        html.P([html.B("Standard errors: classic vs. grouped by bag. "),
+                "Classic treats all cycles as independent. But cycles from "
+                "the same bag share that bag's quirks (a stiffer or "
+                "leakier bag runs slower on all its cycles), so you have "
+                "effectively far fewer independent observations than "
+                "cycles. Grouped-by-bag standard errors account for that. "
+                "They are usually larger, which makes intervals wider and "
+                "p-values larger. That is the honest answer when X is a "
+                "bag property such as lifetime cycles. The 'Bags' column "
+                "shows how many bags the estimate rests on; with fewer than "
+                "about 20, treat the intervals as rough."],
+               style=_HELP_STYLE),
+        html.P([html.B("Robust fitting. "),
+                "Ordinary least squares is pulled hard by extreme points, "
+                "such as times that hit a ceiling or a stuck cycle. "
+                "Robust (Huber) fitting down-weights points far from the "
+                "trend so the line follows the bulk of the data. The notes "
+                "say what share of points were down-weighted. R² isn't "
+                "reported for robust fits. If robust and standard fits "
+                "disagree, the extreme points are driving the standard one."],
+               style=_HELP_STYLE),
+        html.P([html.B("Binned medians. "),
+                "Cycles are grouped into X bins; each diamond is the median "
+                "of that bin (bars on the all-data series show the middle "
+                "50%). Medians ignore extreme values, so slow drifts that "
+                "are invisible in a dense cloud show up as a trend of "
+                "diamonds. Compare against the regression line to check "
+                "that a straight line is the right shape."],
+               style=_HELP_STYLE),
+        html.P([html.B("Adjust for. "),
+                "Adding factors (mold, shift, operator experience, etc.) "
+                "shows the X effect with those held constant. Only adjust "
+                "for things that could confuse the relationship, not for "
+                "things X itself causes."], style=_HELP_STYLE),
+    ])
 
 
 _EXPORT_BTN = {
@@ -519,6 +645,21 @@ def layout():
                                 },
                             ),
 
+                            html.Label("Fitting method", style={
+                                **LABEL, "marginTop": "10px"}),
+                            dcc.Dropdown(
+                                id="explorer-fit-method",
+                                options=FIT_METHOD_OPTIONS,
+                                value="ols", clearable=False,
+                            ),
+                            html.Label("Standard errors", style={
+                                **LABEL, "marginTop": "10px"}),
+                            dcc.Dropdown(
+                                id="explorer-fit-se",
+                                options=FIT_SE_OPTIONS,
+                                value="classic", clearable=False,
+                            ),
+
                             html.Label("Moving Average", style={
                                 **LABEL, "marginTop": "12px"}),
                             dcc.Checklist(
@@ -546,6 +687,43 @@ def layout():
                                     ),
                                 ]),
                             ]),
+
+                            html.Label("Binned Medians", style={
+                                **LABEL, "marginTop": "12px"}),
+                            dcc.Checklist(
+                                id="explorer-bins-on",
+                                options=[{"label": " Show binned medians",
+                                          "value": "bins"}],
+                                value=[],
+                                inputStyle={"marginRight": "6px"},
+                                labelStyle={"fontSize": "13px",
+                                            "color": "#334155",
+                                            "cursor": "pointer"},
+                            ),
+                            html.Div("Bin width in X units (days on a date "
+                                     "axis). Blank = automatic.",
+                                     style={"fontSize": "11px",
+                                            "color": "#94a3b8",
+                                            "margin": "4px 0"}),
+                            dcc.Input(
+                                id="explorer-bin-width", type="number",
+                                min=0, value=None, debounce=True,
+                                placeholder="auto", style=INPUT_STYLE,
+                            ),
+
+                            html.Label("Adjusted Plot", style={
+                                **LABEL, "marginTop": "12px"}),
+                            dcc.Checklist(
+                                id="explorer-adj-on",
+                                options=[{"label": " Show adjusted plot "
+                                          "(needs Linear + Adjust for)",
+                                          "value": "adj"}],
+                                value=[],
+                                inputStyle={"marginRight": "6px"},
+                                labelStyle={"fontSize": "13px",
+                                            "color": "#334155",
+                                            "cursor": "pointer"},
+                            ),
 
                             html.Label("Fit To", style={
                                 **LABEL, "marginTop": "12px"}),
@@ -755,6 +933,17 @@ html.Div(style={"display": "flex", "gap": "8px"}, children=[
                             ),
                         ]),
 
+                        html.Div(id="explorer-adj-panel", className="panel",
+                                 style={"display": "none"}, children=[
+                            html.Label("Adjusted Plot", style=LABEL),
+                            html.Div(id="explorer-adj-note", style={
+                                "fontSize": "12px", "color": "#475569",
+                                "lineHeight": "1.55", "marginBottom": "6px",
+                            }),
+                            dcc.Graph(id="explorer-adj-graph",
+                                      config={"displaylogo": False}),
+                        ]),
+
                         html.Div(className="panel", children=[
                             html.Div(style={
                                 "display": "flex",
@@ -769,10 +958,13 @@ html.Div(style={"display": "flex", "gap": "8px"}, children=[
                                             style=_EXPORT_BTN),
                             ]),
                             html.Div(id="explorer-fit-notes", style={
-                                "fontSize": "12px", "color": "#64748b",
+                                "fontSize": "12px", "color": "#334155",
                                 "marginBottom": "8px",
-                            }, children="Choose a regression or moving "
-                                        "average to see results here."),
+                                "lineHeight": "1.5",
+                            }, children="Choose a regression, moving "
+                                        "average or binned medians to see "
+                                        "results here."),
+                            HELP_DETAILS,
                             dash_table.DataTable(
                                 id="explorer-fit-table",
                                 columns=[{"name": c, "id": c}
@@ -847,6 +1039,56 @@ html.Div(style={"display": "flex", "gap": "8px"}, children=[
                                 }],
                                 sort_action="native",
                                 filter_action="native",
+                                page_size=20,
+                            ),
+                        ]),
+
+                        html.Div(className="panel", children=[
+                            html.Div(style={
+                                "display": "flex",
+                                "justifyContent": "space-between",
+                                "alignItems": "center",
+                                "marginBottom": "8px",
+                            }, children=[
+                                html.Label("Binned Medians", style={
+                                    **LABEL, "marginBottom": "0"}),
+                                html.Button("Binned Medians CSV",
+                                            id="explorer-bins-csv-btn",
+                                            style=_EXPORT_BTN),
+                            ]),
+                            html.Div("Each row is one X bin: the median "
+                                     "and middle-50% range (Q1-Q3) of Y. "
+                                     "Bins with fewer than 5 cycles are "
+                                     "left out.",
+                                     style={"fontSize": "12px",
+                                            "color": "#64748b",
+                                            "marginBottom": "8px"}),
+                            dash_table.DataTable(
+                                id="explorer-bin-table",
+                                columns=[{"name": c, "id": c}
+                                         for c in BIN_TABLE_COLUMNS],
+                                data=[],
+                                style_table={"overflowX": "auto"},
+                                style_header={
+                                    "backgroundColor": "#f1f5f9",
+                                    "color": "#475569", "fontWeight": "600",
+                                    "fontSize": "12px",
+                                    "border": "1px solid #e2e8f0",
+                                    "padding": "8px 10px",
+                                },
+                                style_cell={
+                                    "backgroundColor": "#ffffff",
+                                    "color": "#1e293b", "fontSize": "12px",
+                                    "border": "1px solid #e2e8f0",
+                                    "padding": "6px 10px",
+                                    "textAlign": "left",
+                                    "fontFamily": "Inter, sans-serif",
+                                },
+                                style_data_conditional=[{
+                                    "if": {"row_index": "odd"},
+                                    "backgroundColor": "#f8fafc",
+                                }],
+                                sort_action="native",
                                 page_size=20,
                             ),
                         ]),
@@ -948,6 +1190,7 @@ def register_callbacks(app):
         Output("explorer-fit-notes",   "children"),
         Output("explorer-ma-table",    "data"),
         Output("explorer-ma-note",     "children"),
+        Output("explorer-bin-table",   "data"),
         Input("explorer-run-btn",      "n_clicks"),
         State("explorer-y",            "value"),
         State("explorer-x",            "value"),
@@ -965,15 +1208,21 @@ def register_callbacks(app):
         State("explorer-ma-window",    "value"),
         State("explorer-ma-mode",      "value"),
         State("explorer-fit-scope",    "value"),
+        State("explorer-fit-method",   "value"),
+        State("explorer-fit-se",       "value"),
+        State("explorer-bins-on",      "value"),
+        State("explorer-bin-width",    "value"),
         prevent_initial_call=True,
     )
     def run_explorer(n_clicks, y_col, x_col, color_col, mold,
                      emp_numbers, bag_numbers, date_start, date_end, options,
                      fit_type, fit_degree, fit_extras, ma_on, ma_window,
-                     ma_mode, fit_scope):
+                     ma_mode, fit_scope, fit_method, fit_se, bins_on,
+                     bin_width):
         exclude_flagged = "include_flagged" not in (options or [])
         fit_cfg = _fit_cfg(fit_type, fit_degree, fit_extras, ma_on,
-                           ma_window, ma_mode, fit_scope)
+                           ma_window, ma_mode, fit_scope, fit_method,
+                           fit_se, bins_on, bin_width, x_col, y_col)
         try:
             conn = get_connection(DB_PATH)
             df   = get_cycles_for_explorer(
@@ -988,14 +1237,15 @@ def register_callbacks(app):
             conn.close()
         except Exception as e:
             return (build_scatter(None, x_col, y_col, color_col),
-                    [], f"Database error: {e}", None, None, [], "", [], "")
+                    [], f"Database error: {e}", None, None, [], "", [], "",
+                    [])
 
         if df.empty:
             return (build_scatter(None, x_col, y_col, color_col),
                     [], "No data found for the selected filters.",
-                    None, None, [], "", [], "")
+                    None, None, [], "", [], "", [])
 
-        fig, fit_rows, ma_rows, ma_note, notes = build_figure(
+        fig, fit_rows, ma_rows, ma_note, notes, bin_rows, sums = build_figure(
             df, x_col, y_col, color_col, fit_cfg)
         stats_rows = _build_stats_table(df, y_col, color_col)
         status     = f"{len(df):,} cycles loaded."
@@ -1005,7 +1255,8 @@ def register_callbacks(app):
                      "fit_cfg": fit_cfg}
 
         return (fig, stats_rows, status, df_json, axis_data,
-                fit_rows, " ".join(notes), ma_rows, ma_note)
+                fit_rows, _summary_children(sums, notes), ma_rows, ma_note,
+                bin_rows)
 
 
     # ── Fit controls: redraw trend lines on the already-loaded data ──
@@ -1016,6 +1267,7 @@ def register_callbacks(app):
         Output("explorer-axis-store",  "data",     allow_duplicate=True),
         Output("explorer-ma-table",    "data",     allow_duplicate=True),
         Output("explorer-ma-note",     "children", allow_duplicate=True),
+        Output("explorer-bin-table",   "data",     allow_duplicate=True),
         Input("explorer-fit-type",     "value"),
         Input("explorer-fit-degree",   "value"),
         Input("explorer-fit-extras",   "value"),
@@ -1023,22 +1275,103 @@ def register_callbacks(app):
         Input("explorer-ma-window",    "value"),
         Input("explorer-ma-mode",      "value"),
         Input("explorer-fit-scope",    "value"),
+        Input("explorer-fit-method",   "value"),
+        Input("explorer-fit-se",       "value"),
+        Input("explorer-bins-on",      "value"),
+        Input("explorer-bin-width",    "value"),
         State("explorer-data-store",   "data"),
         State("explorer-axis-store",   "data"),
         prevent_initial_call=True,
     )
     def update_fits(fit_type, fit_degree, fit_extras, ma_on, ma_window,
-                    ma_mode, fit_scope, df_json, axis_data):
+                    ma_mode, fit_scope, fit_method, fit_se, bins_on,
+                    bin_width, df_json, axis_data):
         if not df_json or not axis_data:
-            return (dash.no_update, dash.no_update, dash.no_update,
-                    dash.no_update, dash.no_update, dash.no_update)
+            return (dash.no_update,) * 7
         fit_cfg = _fit_cfg(fit_type, fit_degree, fit_extras, ma_on,
-                           ma_window, ma_mode, fit_scope)
+                           ma_window, ma_mode, fit_scope, fit_method,
+                           fit_se, bins_on, bin_width,
+                           axis_data["x"], axis_data["y"])
         df = _load_df(df_json)
-        fig, fit_rows, ma_rows, ma_note, notes = build_figure(
-            df, axis_data["x"], axis_data["y"], axis_data["color"], fit_cfg)
-        return (fig, fit_rows, " ".join(notes),
-                {**axis_data, "fit_cfg": fit_cfg}, ma_rows, ma_note)
+        fig, fit_rows, ma_rows, ma_note, notes, bin_rows, sums = \
+            build_figure(df, axis_data["x"], axis_data["y"],
+                         axis_data["color"], fit_cfg)
+        return (fig, fit_rows, _summary_children(sums, notes),
+                {**axis_data, "fit_cfg": fit_cfg}, ma_rows, ma_note,
+                bin_rows)
+
+
+    # ── Adjusted (partial-residual) plot ──
+    @app.callback(
+        Output("explorer-adj-panel",   "style"),
+        Output("explorer-adj-graph",   "figure"),
+        Output("explorer-adj-note",    "children"),
+        Input("explorer-adj-on",       "value"),
+        Input("explorer-data-store",   "data"),
+        Input("explorer-fit-type",     "value"),
+        Input("explorer-fit-extras",   "value"),
+        Input("explorer-fit-method",   "value"),
+        Input("explorer-fit-se",       "value"),
+        State("explorer-axis-store",   "data"),
+        prevent_initial_call=True,
+    )
+    def update_adjusted(adj_on, df_json, fit_type, extras, method, se,
+                        axis_data):
+        hide = {"display": "none"}
+        if "adj" not in (adj_on or []) or not df_json or not axis_data:
+            return hide, go.Figure(), ""
+        show = {"display": "block"}
+        x_col, y_col, color_col = (axis_data["x"], axis_data["y"],
+                                   axis_data["color"])
+        if fit_type != "linear":
+            return show, go.Figure(), ("Choose Regression = Linear to see "
+                                       "the adjusted plot.")
+        df = _load_df(df_json)
+        cfg = _fit_cfg(fit_type, 2, extras, [], 50, "points", ["overall"],
+                       method, se, [], None, x_col, y_col)
+        try:
+            pts, info = ft.adjusted_plot_data(df, x_col, y_col, cfg)
+        except ValueError as e:
+            return show, go.Figure(), f"No adjusted plot: {e}."
+        x_label = _label_of(X_AXIS_OPTIONS, x_col)
+        y_label = _label_of(Y_AXIS_OPTIONS, y_col)
+        fig = go.Figure()
+        sub = df.loc[pts.index]
+        if color_col not in (None, "none") and color_col in sub.columns:
+            cmap = _color_map(sub, x_col, y_col, color_col)
+            for cat, g in sub.groupby(color_col, dropna=False):
+                fig.add_trace(go.Scattergl(
+                    x=pts.loc[g.index, "x_adj"], y=pts.loc[g.index, "y_adj"],
+                    mode="markers", name=str(cat),
+                    marker=dict(size=5, opacity=0.4,
+                                color=cmap.get(str(cat), "#64748b"))))
+        else:
+            fig.add_trace(go.Scattergl(
+                x=pts["x_adj"], y=pts["y_adj"], mode="markers",
+                name="Cycles",
+                marker=dict(size=5, opacity=0.4, color="#2563eb")))
+        fig.add_trace(go.Scatter(
+            x=info["line_x"], y=info["line_y"], mode="lines",
+            name="Adjusted fit", line=dict(color=OVERALL_REG_COLOR, width=3.5)))
+        fig.update_layout(
+            height=420, paper_bgcolor="#ffffff", plot_bgcolor="#f8fafc",
+            margin=dict(l=60, r=20, t=20, b=50),
+            xaxis=dict(title=f"{x_label}, adjusted", gridcolor="#e2e8f0"),
+            yaxis=dict(title=f"{y_label}, adjusted", gridcolor="#e2e8f0"),
+            font=dict(family="Inter, sans-serif", size=12),
+        )
+        note = (f"Adjusted for {', '.join(info['adjusted_for'])}. Each point "
+                f"is a cycle with those factors' effects removed from both "
+                f"axes (so values are 'relative to what the factors predict', "
+                f"re-centered on the overall averages). The slope here is "
+                f"the same X effect as in the Fit Results table. "
+                f"R² on the raw plot: {info['raw_r2']:.3f}; after "
+                f"adjusting: {info['partial_r2']:.3f} (partial R²). "
+                f"N={info['n']:,}. Points are not individual raw cycles, so "
+                f"use the main plot for hover details.")
+        if info["robust"]:
+            note += " The line uses the robust method; partial R² is from least squares."
+        return show, fig, note
 
 
     # ── CSV exports: stats table, plotted data, fit results ──
@@ -1048,6 +1381,7 @@ def register_callbacks(app):
         Input("explorer-data-csv-btn",   "n_clicks"),
         Input("explorer-fits-csv-btn",   "n_clicks"),
         Input("explorer-ma-csv-btn",     "n_clicks"),
+        Input("explorer-bins-csv-btn",   "n_clicks"),
         State("explorer-stats-table",    "data"),
         State("explorer-fit-table",      "data"),
         State("explorer-data-store",     "data"),
@@ -1055,7 +1389,7 @@ def register_callbacks(app):
         State("explorer-scatter",        "selectedData"),
         prevent_initial_call=True,
     )
-    def export_csv(n_stats, n_data, n_fits, n_ma, stats_rows, fit_rows,
+    def export_csv(n_stats, n_data, n_fits, n_ma, n_bins, stats_rows, fit_rows,
                    df_json, axis_data, selected_data):
         stamp   = dt.datetime.now().strftime("%Y%m%d_%H%M")
         trigger = ctx.triggered_id
@@ -1078,15 +1412,31 @@ def register_callbacks(app):
             if not df_json or not axis_data or not axis_data.get("fit_cfg"):
                 return dash.no_update
             df = _load_df(df_json)
-            ma_all = []
+            ex = {}
             ft.compute_fits(df, axis_data["x"], axis_data["y"],
                             axis_data["color"], axis_data["fit_cfg"],
-                            ma_rows=ma_all)
+                            extras=ex)
+            ma_all = ex.get("ma_rows", [])
             if not ma_all:
                 return dash.no_update
             return dcc.send_string(
                 pd.DataFrame(ma_all)[MA_TABLE_COLUMNS].to_csv(index=False),
                 f"cycle_moving_average_{stamp}.csv")
+
+        if trigger == "explorer-bins-csv-btn":
+            if not df_json or not axis_data or not axis_data.get("fit_cfg"):
+                return dash.no_update
+            df = _load_df(df_json)
+            ex = {}
+            ft.compute_fits(df, axis_data["x"], axis_data["y"],
+                            axis_data["color"], axis_data["fit_cfg"],
+                            extras=ex)
+            if not ex.get("bin_rows"):
+                return dash.no_update
+            return dcc.send_string(
+                pd.DataFrame(ex["bin_rows"])[BIN_TABLE_COLUMNS]
+                .to_csv(index=False),
+                f"cycle_binned_medians_{stamp}.csv")
 
         if trigger == "explorer-data-csv-btn":
             if not df_json:
@@ -1212,6 +1562,19 @@ def register_callbacks(app):
                     cmap = _color_map(plot_df, x_col, y_col, color_col)
                     for fit in fits:
                         color, dash_, width = _fit_style(fit, cmap)
+                        if fit["kind"] == "bin":
+                            if fit["group"] is None:
+                                ax.errorbar(
+                                    fit["x"], fit["y"],
+                                    yerr=[fit["y"] - fit["q1"],
+                                          fit["q3"] - fit["y"]],
+                                    fmt="D-", color=color, ms=5, lw=1,
+                                    capsize=2, label=fit["label"])
+                            else:
+                                ax.plot(fit["x"], fit["y"], "D-",
+                                        color=color, ms=5, lw=1,
+                                        label=fit["label"])
+                            continue
                         ax.plot(fit["x"], fit["y"], color=color,
                                 linestyle="-" if dash_ == "solid" else "--",
                                 linewidth=width * 0.7,

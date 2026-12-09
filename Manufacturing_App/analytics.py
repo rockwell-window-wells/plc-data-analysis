@@ -236,6 +236,9 @@ def get_cycles_for_explorer(
         day_name      -- 'Monday' ... 'Sunday'
         operator_name -- name of the operator (or 'Unknown' if none matched)
         shift         -- operator's shift at cycle time
+        operator_experience_years -- years from the operator's start date
+                         (operators.active_from) to the cycle; NaN if no
+                         operator matched
         bag_label     -- 'Bag 07' style label ('No bag' if none recorded)
         bag_cycles    -- recalculated lifetime cycles of the bag (falls back
                          to the PLC counter if the database has not yet been
@@ -334,6 +337,7 @@ def get_cycles_for_explorer(
             p.cycle_id,
             o.name        AS operator_name,
             o.shift,
+            o.active_from,
             o.employee_number
         FROM cycle_operator_presence p
         JOIN operators o ON o.id = p.operator_id
@@ -345,13 +349,21 @@ def get_cycles_for_explorer(
         # Keep only the first full-cycle operator per cycle
         op_df = op_df.drop_duplicates(subset="cycle_id", keep="first")
         df = df.merge(
-            op_df[["cycle_id", "operator_name", "shift"]],
+            op_df[["cycle_id", "operator_name", "shift", "active_from"]],
             on="cycle_id",
             how="left",
         )
+        start = pd.to_datetime(df["active_from"], errors="coerce",
+                               format="ISO8601")
+        df["operator_experience_years"] = (
+            (df["cycle_timestamp"] - start).dt.total_seconds()
+            / (365.25 * 86400)
+        ).clip(lower=0)
+        df = df.drop(columns=["active_from"])
     else:
         df["operator_name"] = "Unknown"
         df["shift"]         = "Unknown"
+        df["operator_experience_years"] = np.nan
 
     df["operator_name"] = df["operator_name"].fillna("Unknown")
     df["shift"]         = df["shift"].fillna("Unknown")
