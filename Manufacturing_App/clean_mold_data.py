@@ -21,6 +21,7 @@ import pandas as pd
 import numpy as np
 import datetime as dt
 import os
+import yaml
 from bisect import bisect_left
 from itertools import groupby
 
@@ -48,8 +49,12 @@ def safe_int(value, fallback=0):
 # Configuration
 # ---------------------------------------------------------------------------
 
-DB_PATH = "C:/Users/Ryan.Larson/Documents/Rockwell Manufacturing Database/manufacturing.db"
-# DB_PATH = "manufacturing.db"
+# Database path comes from config_vars.yaml (next to this script), the same
+# file the dashboard uses, so Windows and Ubuntu each use their own db_path.
+CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "config_vars.yaml")
+with open(CONFIG_FILE, "r") as _f:
+    DB_PATH = yaml.safe_load(_f)["db_path"]
 
 # Saturation thresholds -- same values as your existing code
 LAYUP_THRESHOLD = 275
